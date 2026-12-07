@@ -1,6 +1,6 @@
 # AReaL rollout load balancing
 
-[Participant instructions](instruction.md) · [Nine CPU cases](tests/routing_cases.py) · [Calibration](CALIBRATION.md)
+[Participant instructions](instruction.md) · [Eleven CPU cases](tests/routing_cases.py) · [Calibration](CALIBRATION.md)
 
 ## Run with Harbor
 
@@ -21,7 +21,7 @@ their own virtual environment. The participant receives the round-robin starter
 in `/app/submission`, a read-only GPU runner and a round-robin comparison
 runtime. The oracle applies the reference patch and runs the public recipe.
 Harbor transfers the submitted source and public receipt to the verifier.
-The verifier runs the nine CPU cases first. For a CPU pass it checks that the
+The verifier runs the eleven CPU cases first. For a CPU pass it checks that the
 receipt matches those sources, then runs both the public and held-out GPU loads.
 Each GPU run includes replay and two Megatron/AWEX training updates.
 
@@ -54,7 +54,7 @@ bash tests/test.sh
 
 For a CPU-only comparison, use `"$BENCH_CPU_PYTHON" tests/grade.py --cpu-only
 "$BENCH_SUBMISSION"` before and after applying the patch. The starter should
-pass 0/9 and the reference 9/9. This diagnostic does not issue a Harbor reward.
+pass 0/11 and the reference 11/11. This diagnostic does not issue a Harbor reward.
 
 ## Updating the task
 

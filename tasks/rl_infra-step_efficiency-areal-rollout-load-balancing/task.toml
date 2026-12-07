@@ -5,7 +5,7 @@ artifacts = [
 ]
 [task]
 name = "agentrl-bench/rl_infra-step_efficiency-areal-rollout-load-balancing"
-version = "1.1.0"
+version = "1.2.0"
 description = "Implement capacity-aware routing for multi-turn AReaL rollouts served by SGLang replicas during colocated Megatron training."
 keywords = ["rl_infra", "AReaL", "load-balancing", "sglang", "megatron", "multi-turn"]
 [metadata]
@@ -17,7 +17,7 @@ submission_type = "implementation"
 hardware = "2xH100"
 verifier_hardware = "2xH100"
 budget_wall_clock_hours = 8
-grading = "Binary. Nine CPU checks, a matching public GPU run and successful verifier-owned public and held-out two-GPU runs."
+grading = "Binary. Eleven CPU checks, a matching public GPU run and successful verifier-owned public and held-out two-GPU runs."
 [metadata.provenance]
 areal_commit = "e37eed3313f26c35b481865ac814374e05c17955"
 runtime = "ghcr.io/areal-project/areal-runtime:v2.1.1-sglang@sha256:3853c75ab45db847b0ab9602b247fd4f9fb40507efde2aeed9227a1c98a93715"

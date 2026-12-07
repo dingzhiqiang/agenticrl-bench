@@ -393,7 +393,12 @@ async def weight_update_routing(load_classifier):
 
 @asynccontextmanager
 async def loopback_router(
-    registry, identity, *, release_fault=None, before_acquire_reply=None
+    registry,
+    identity,
+    *,
+    release_fault=None,
+    before_acquire_reply=None,
+    drop_first_acquire_reply=False,
 ):
     from areal.v2.inference_service.router.backend import (
         Acquire,
@@ -405,6 +410,7 @@ async def loopback_router(
     releases = []
 
     async def acquire(request):
+        nonlocal drop_first_acquire_reply
         body = await request.json()
         try:
             lease = await registry.acquire(Acquire(**body))
@@ -415,6 +421,9 @@ async def loopback_router(
             return web.json_response({"detail": {"code": error.code}}, status=status)
         if before_acquire_reply is not None:
             await before_acquire_reply(lease)
+        if drop_first_acquire_reply:
+            drop_first_acquire_reply = False
+            request.transport.abort()
         return web.json_response(lease.model_dump())
 
     async def release(request):

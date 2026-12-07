@@ -1,4 +1,4 @@
-"""Nine scored CPU cases for the rollout load-balancing task."""
+"""Independently scored CPU cases for the rollout load-balancing task."""
 
 import argparse
 import asyncio
@@ -10,6 +10,8 @@ from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
+import aiohttp
+
 from replay import (
     acquire_new,
     all_release_attempts_fail,
@@ -18,6 +20,7 @@ from replay import (
     equal_capacity_balancing,
     expect,
     known_generation_rejections,
+    loopback_router,
     new_pool,
     observe_execution,
     release_recovers_after_transport_fault,
@@ -110,7 +113,7 @@ async def weighted_replica_selection(classifier):
     await unequal_capacity_balancing(classifier)
 
 
-async def close_during_acquire_retry():
+async def close_during_acquire_retry(_):
     from areal.v2.inference_service.router.backend import (
         Acquire,
         CloseSession,
@@ -140,6 +143,15 @@ async def close_during_acquire_retry():
         and snapshot["outstanding"] == 1,
         f"Session cleanup affected a live lease: {snapshot}",
     )
+    # Both arrivals see the same unique minimum: the other session is still
+    # generating, and each new arrival finishes before the next one starts.
+    for _ in range(2):
+        arrival = await acquire_new(pool, identity)
+        expect(
+            arrival.backend_id == active.backend_id,
+            "After close and duplicate release, the next generation must use the freed replica",
+        )
+        await release(pool, identity, arrival)
     await release(pool, identity, other)
     await pool.set_state(
         identity["pool_id"],
@@ -206,8 +218,6 @@ async def concurrent_weighted_admission(_):
             "Duplicate releases left incorrect load",
         )
 
-    await close_during_acquire_retry()
-
 
 async def uncertain_turn(owner, idle, generate, **fault):
     pool, identity = await new_pool((2, 2))
@@ -266,6 +276,60 @@ async def fence_unconfirmed_release(classifier):
         )
 
 
+async def recover_lost_acquire_reply(_):
+    from areal.v2.inference_service.router.client import RouteClient
+
+    for busy, idle in (("0", "1"), ("1", "0")):
+        pool, identity = await new_pool((1, 1))
+        await reserve_on(pool, identity, busy, idle, 2)
+        grants, generations = [], []
+
+        async def record_grant(lease):
+            grants.append(lease)
+
+        async def generate(lease):
+            generations.append(lease)
+            return "tokens", "completed"
+
+        async with loopback_router(
+            pool,
+            identity,
+            before_acquire_reply=record_grant,
+            drop_first_acquire_reply=True,
+        ) as (url, releases):
+            client = RouteClient(
+                url, **identity, admin_api_key=uuid4().hex, metadata_timeout=2
+            )
+            client.set_sender_state(False, 1)
+            async with aiohttp.ClientSession() as http:
+                result = await client.execute(http, uuid4().hex, generate)
+        expect(
+            len(grants) >= 2 and all(lease == grants[0] for lease in grants),
+            f"Lost acquire reply must recover the original lease: {grants}",
+        )
+        expect(
+            grants[0].backend_id == idle
+            and generations == [grants[0]]
+            and result == ("tokens", 7),
+            f"Expected one generation on idle replica {idle}: {generations}, {result}",
+        )
+        expect(
+            releases
+            and all(
+                r["lease_id"] == grants[0].lease_id and r["outcome"] == "completed"
+                for r in releases
+            ),
+            f"Unexpected release after acquire retry: {releases}",
+        )
+        snapshot = await pool.snapshot(**identity)
+        expect(
+            snapshot["state"] == "READY"
+            and snapshot["backends"][busy]["outstanding"] == 2
+            and snapshot["backends"][idle]["outstanding"] == 0,
+            f"Lost acquire reply changed replica accounting: {snapshot}",
+        )
+
+
 CASES = (
     equal_capacity_balancing,
     recover_lost_release,
@@ -276,6 +340,8 @@ CASES = (
     weight_update_routing,
     fence_ambiguous_generation,
     fence_unconfirmed_release,
+    close_during_acquire_retry,
+    recover_lost_acquire_reply,
 )
 
 

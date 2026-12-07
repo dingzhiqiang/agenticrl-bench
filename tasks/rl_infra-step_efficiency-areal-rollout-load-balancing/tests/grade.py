@@ -64,7 +64,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("submission", type=Path, help="The submitted AReaL source tree")
     parser.add_argument(
-        "--cpu-only", action="store_true", help="Run the nine CPU routing cases"
+        "--cpu-only", action="store_true", help="Run the CPU routing cases"
     )
     parser.add_argument(
         "--dev-receipt", type=Path, help="Public run receipt collected by verifier"

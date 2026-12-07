@@ -6,7 +6,7 @@ the following client and Router interactions. Preserve them when changing admiss
 
 | Event | Expected outcome |
 | --- | --- |
-| Acquire is retried with the same request ID | Return the same active lease, including during a pause. Repeated release frees capacity once. |
+| Acquire is retried with the same request ID | If the Router granted the lease but the reply was lost, retry with the original request ID and recover the same lease. Send generation only once. A retry can still recover an active lease during a pause. Repeated release frees capacity once. |
 | A session calls a tool between model turns | Keep its binding for the next turn. Once its generation lease has been released, the tool wait contributes no GPU load. |
 | A session closes while its last lease is outstanding | Reject new turns. An acquire retry can still recover that active lease. Its final release removes the binding. Closing a pool discards session history, and late cleanup calls must leave it closed and empty. |
 | A bound replica is briefly unavailable | The registry reports `UNAVAILABLE`. The client retries admission within its control timeout. Once the owner recovers, send the waiting turn there once. |
