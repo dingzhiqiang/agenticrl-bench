@@ -110,6 +110,55 @@ async def weighted_replica_selection(classifier):
     await unequal_capacity_balancing(classifier)
 
 
+async def close_during_acquire_retry():
+    from areal.v2.inference_service.router.backend import (
+        Acquire,
+        CloseSession,
+        SetPoolState,
+    )
+
+    pool, identity = await new_pool((1, 1))
+    close = CloseSession(**identity, session_id=uuid4().hex)
+    request = Acquire(**identity, session_id=close.session_id, request_id=uuid4().hex)
+    active = await pool.acquire(request)
+    other = await acquire_new(pool, identity, uuid4().hex)
+    expect(
+        active.backend_id != other.backend_id,
+        "The second session should use the idle replica",
+    )
+    await pool.close_session(close)
+    expect(
+        await pool.acquire(request) == active, "Closing a session lost its active lease"
+    )
+    await routing_error(acquire_new(pool, identity, close.session_id), "SESSION_CLOSED")
+    await release(pool, identity, active)
+    await release(pool, identity, active)
+    snapshot = await pool.snapshot(**identity)
+    expect(
+        snapshot["sessions"] == 1
+        and snapshot["backends"][other.backend_id]["outstanding"] == 1
+        and snapshot["outstanding"] == 1,
+        f"Session cleanup affected a live lease: {snapshot}",
+    )
+    await release(pool, identity, other)
+    await pool.set_state(
+        identity["pool_id"],
+        SetPoolState(
+            run_id=identity["run_id"], control_seq=2, state="CLOSED", weight_version=7
+        ),
+    )
+    await pool.close_session(CloseSession(**identity, session_id=uuid4().hex))
+    await release(pool, identity, active)
+    snapshot = await pool.snapshot(**identity)
+    expect(
+        snapshot["state"] == "CLOSED"
+        and snapshot["closed_sessions"] == 0
+        and snapshot["sessions"] == 0
+        and snapshot["outstanding"] == 0,
+        f"Late cleanup recreated session history after pool shutdown: {snapshot}",
+    )
+
+
 async def concurrent_weighted_admission(_):
     from areal.v2.inference_service.router.backend import Acquire
 
@@ -157,6 +206,8 @@ async def concurrent_weighted_admission(_):
             "Duplicate releases left incorrect load",
         )
 
+    await close_during_acquire_retry()
+
 
 async def uncertain_turn(owner, idle, generate, **fault):
     pool, identity = await new_pool((2, 2))
@@ -195,10 +246,24 @@ async def fence_ambiguous_generation(classifier):
 
 
 async def fence_unconfirmed_release(classifier):
+    from areal.v2.inference_service.router.client import GenerationRejectedError
+
+    def reject():
+        raise GenerationRejectedError("Confirmed rejection before scheduling")
+
     for owner, idle in (("0", "1"), ("1", "0")):
         execute = partial(uncertain_turn, owner, idle)
         await all_release_attempts_fail(classifier, execute=execute)
         await definitive_release_rejection(classifier, execute=execute)
+        output, state, count, outcomes = await execute(reject, release_fault="all")
+        expect(
+            output == ("RoutingError", "EXECUTION_UNCERTAIN")
+            and state == "FAILED"
+            and count == 1
+            and outcomes
+            and set(outcomes) == {"failed"},
+            f"Lost release after confirmed rejection: {output}, {state}, {count}, {outcomes}",
+        )
 
 
 CASES = (

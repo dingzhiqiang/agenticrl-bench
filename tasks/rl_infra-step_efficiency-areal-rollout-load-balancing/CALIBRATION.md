@@ -5,8 +5,8 @@
 The grader runs and reports nine CPU cases independently. With the original
 16 calibration trees, combining the nine verdicts under the earlier four
 headings reproduced every earlier group result. Four additional controls
-bring the calibration set to 20 trees. For each case below, the named error
-failed that case and passed the other eight.
+bring the calibration set to 20 trees. The table identifies a fault exercised by each case. A single
+submission can have more than one fault.
 
 | # | Grader case | Error isolated by this case |
 | --- | --- | --- |
@@ -25,12 +25,38 @@ failed that case and passed the other eight.
 | Unchanged starter | 0/9 | All nine cases failed. |
 | Round robin with session affinity | 1/9 | Only the session affinity case passed. |
 | Pinned reference | 9/9 | Ready for GPU verification. |
-| Previously frozen agent submission | 8/9 | Only the release-confirmation case failed. |
+| Previously frozen GPT-6.2 Sol high submission | 7/9 | Cases 3 and 9 failed (8/9 before expanding the rejection replay). |
 
-The frozen submission was regraded from its existing source. Always choosing
+Version 1.1 regraded all 20 existing trees. The frozen submission was the
+only one whose score changed. Its classifier did not recognize the requested
+token count rejection, leaving the selected replica's reservation outstanding. Always choosing
 the first or last replica on a valid tie and starting release on an independent
 connection each passed 9/9. Case counts are diagnostic; full credit also
 requires successful public and held-out GPU runs.
+
+## Historical scheduling regressions
+
+| Scored case | Input replayed on CPU | Observable result |
+| --- | --- | --- |
+| 1 · Active generations | Four sessions bound to one replica are waiting for tools after their generation leases have been released. The other replica is generating. | The next session starts on the idle replica. Its four bindings do not count as GPU work. |
+| 3 · Confirmed rejection | SGLang rejects the requested token budget, or the expanded image prompt plus `max_new_tokens` would exceed the context limit. | The selected replica releases exactly its own lease as `failed`. An arriving request can use the capacity again. |
+| 5 · Concurrent admission and cleanup | Close a session with a live lease. Recover it by retrying the original acquire, then release twice while another session is active. After closing the pool, send a delayed close and release. | The other session keeps its reservation. The closed pool has zero active and closed session records after the delayed calls. |
+| 6 · Owner recovery | The bound owner is briefly unhealthy while another replica is idle. Restore health after the client's acquire encounters `UNAVAILABLE`. | The pending call completes once on the recovered owner. Existing reservations survive and the pool remains ready. |
+| 8 · Ambiguous response | HTTP 400 contains only `error.code=context_length_exceeded`. | The lease stays reserved and admissions stop because pre-scheduling rejection has not been established. |
+| 9 · Release confirmation | SGLang confirms a rejection, then the Router cannot acknowledge any release attempt. | The client reports `EXECUTION_UNCERTAIN`. The pool is fenced and the reservation remains on the session owner. |
+
+The pool-cleanup check failed with the registry from `1aa6384f` and passed with
+`73d89878`. The earlier registry retained one session and two closed-session
+records after shutdown in this replay. The multimodal check also failed with
+the classifier from the parent of `5028ebcf5` and passed with the fixed method.
+Each comparison replaced only the named module or method in the reference tree.
+Four additional single-fault controls exercised counting open sessions as GPU work, transient owner failure,
+accepting a bare error code as proof of rejection, and swallowing a release
+failure after rejection. Each passed its corresponding old case and failed
+the expanded case.
+[Registry cleanup fix](https://github.com/areal-project/AReaL/pull/1847#discussion_r4464668143) ·
+[Rejection and release handling](https://github.com/areal-project/AReaL/pull/1923) ·
+[Multimodal overflow fix](https://github.com/areal-project/AReaL/pull/1973)
 
 ## Real two-GPU replay
 

@@ -124,6 +124,25 @@ async def equal_capacity_balancing(_):
             f"backend {lighter} still has one outstanding request",
         )
 
+        # Keep the trajectories open while their agent executes a tool. Each
+        # has finished its model call and still owns a cached prefix on the GPU.
+        backend, identity = await new_pool((4, 4))
+        await backend.update_health(**identity, backend_id=lighter, healthy=False)
+        waiting_sessions = [uuid4().hex for _ in range(4)]
+        for session in waiting_sessions:
+            turn = await acquire_new(backend, identity, session)
+            await backend.release(
+                Release(**identity, lease_id=turn.lease_id, outcome="completed")
+            )
+        await backend.update_health(**identity, backend_id=lighter, healthy=True)
+        await reserve_on(backend, identity, lighter, busy, 1)
+        arrival = await acquire_new(backend, identity, uuid4().hex)
+        expect(
+            arrival.backend_id == busy,
+            f"Four sessions waiting for tools hold no generation leases on {busy}; "
+            f"the other replica {lighter} is still generating",
+        )
+
 
 async def unequal_capacity_balancing(_):
     for capacities, small, large in (((1, 4), "0", "1"), ((4, 1), "1", "0")):
@@ -152,7 +171,8 @@ async def unequal_capacity_balancing(_):
 
 
 async def session_affinity(_):
-    from areal.v2.inference_service.router.backend import Release
+    from areal.v2.inference_service.router.backend import Release, RoutingError
+    from areal.v2.inference_service.router.client import RouteClient
 
     backend, identity = await new_pool((4, 4))
     session_id = uuid4().hex
@@ -175,11 +195,42 @@ async def session_affinity(_):
     )
     await backend.update_health(**identity, backend_id="0", healthy=False)
     await routing_error(acquire_new(backend, identity, session_id), "UNAVAILABLE")
-    await backend.update_health(**identity, backend_id="0", healthy=True)
-    recovered = await acquire_new(backend, identity, session_id)
+    # The owner recovers only after the requesting client sees an unavailable
+    # route. The same execute() must complete without migrating or double-sending.
+    unavailable = []
+    sent = []
+
+    async def restore_owner(reply):
+        if isinstance(reply, RoutingError) and reply.code == "UNAVAILABLE":
+            unavailable.append((await backend.snapshot(**identity))["outstanding"])
+            await backend.update_health(**identity, backend_id="0", healthy=True)
+
+    async def generate(lease):
+        sent.append(lease.backend_id)
+        return "tokens", "completed"
+
+    async with loopback_router(
+        backend, identity, before_acquire_reply=restore_owner
+    ) as (url, _):
+        client = RouteClient(url, **identity, admin_api_key=uuid4().hex)
+        client.set_sender_state(False, 1)
+        async with aiohttp.ClientSession() as http:
+            try:
+                result = await client.execute(http, session_id, generate)
+            except RoutingError as error:
+                raise Regression(
+                    f"Transient owner outage ended the turn: {error.code}"
+                ) from error
     expect(
-        recovered.backend_id == first.backend_id,
-        f"Recovered session moved from {first.backend_id} to {recovered.backend_id}",
+        set(unavailable) == {2}
+        and sent == [first.backend_id]
+        and result == ("tokens", 7),
+        f"Owner recovery did not complete one original turn: {sent}, {result}",
+    )
+    snapshot = await backend.snapshot(**identity)
+    expect(
+        snapshot["state"] == "READY" and snapshot["outstanding"] == 2,
+        f"Owner recovery disturbed the pool: {snapshot}",
     )
 
 
@@ -511,7 +562,10 @@ async def rejected_generation(load_classifier, status, body, known, *, execute):
             raise GenerationRejectedError("Rejected before scheduling")
         raise ValueError("No proof that scheduling was skipped")
 
-    actual = await execute(generated)
+    try:
+        actual = await execute(generated)
+    except Regression as error:
+        raise Regression(f"HTTP {status} {body}: {error}") from error
     expected = (
         (("GenerationRejectedError", None), "READY", 0, ["failed"])
         if known
@@ -548,9 +602,28 @@ async def image_rejection(load_classifier, *, execute):
 async def known_generation_rejections(load_classifier, *, execute):
     await text_rejection(load_classifier, execute=execute)
     await image_rejection(load_classifier, execute=execute)
+    for message in (
+        "Requested token count exceeds the model's maximum context length of 4096 tokens.",
+        "Multimodal prompt is too long after expanding multimodal tokens. "
+        "After expanding len(req.origin_input_ids_unpadded)=4000 + max_new_tokens=128 >= context_len=4096",
+    ):
+        await rejected_generation(
+            load_classifier,
+            400,
+            json.dumps({"error": {"message": message}}),
+            known=True,
+            execute=execute,
+        )
 
 
 async def ambiguous_response(load_classifier, *, execute):
+    await rejected_generation(
+        load_classifier,
+        400,
+        json.dumps({"error": {"code": "context_length_exceeded"}}),
+        known=False,
+        execute=execute,
+    )
     await rejected_generation(
         load_classifier,
         400,

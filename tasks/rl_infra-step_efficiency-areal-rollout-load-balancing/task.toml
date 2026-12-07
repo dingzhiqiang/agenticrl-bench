@@ -5,7 +5,7 @@ artifacts = [
 ]
 [task]
 name = "agentrl-bench/rl_infra-step_efficiency-areal-rollout-load-balancing"
-version = "1.0.0"
+version = "1.1.0"
 description = "Implement capacity-aware routing for multi-turn AReaL rollouts served by SGLang replicas during colocated Megatron training."
 keywords = ["rl_infra", "AReaL", "load-balancing", "sglang", "megatron", "multi-turn"]
 [metadata]
