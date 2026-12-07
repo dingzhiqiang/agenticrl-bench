@@ -70,24 +70,29 @@ def prepare(args):
     root.mkdir(exist_ok=False, parents=True)
     reference = root / "reference"
     reference.mkdir()
-    path = root / "runtime.tar"
-    with path.open("wb") as archive:
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(args.repo),
-                "archive",
-                args.commit,
-                "areal",
-                "examples",
-                "pyproject.toml",
-            ],
-            stdout=archive,
-            check=True,
-        )
-    subprocess.run(["tar", "-xf", str(path), "-C", str(reference)], check=True)
-    path.unlink()
+    if args.repo.is_file():
+        # The image contains the immutable round-robin runtime archive only.
+        subprocess.run(["tar", "-xf", str(args.repo), "-C", str(reference)], check=True)
+    else:
+        path = root / "runtime.tar"
+        with path.open("wb") as archive:
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(args.repo),
+                    "archive",
+                    args.commit,
+                    "areal",
+                    "examples",
+                    "pyproject.toml",
+                ],
+                stdout=archive,
+                check=True,
+            )
+        subprocess.run(["tar", "-xf", str(path), "-C", str(reference)], check=True)
+        path.unlink()
+        round_robin(reference / ROUTER / "backend.py")
     candidate = root / "candidate"
     shutil.copytree(reference, candidate)
     shutil.copyfile(
@@ -123,7 +128,6 @@ def prepare(args):
 """,
         )
     )
-    round_robin(reference / ROUTER / "backend.py")
     for tree in (reference, candidate):
         replay_root = root / "replay-runtime" / tree.name
         replay_files = set(

@@ -1,0 +1,15 @@
+AReaL rollout load balancing
+
+The starter, the reference routing patch and the comparison runtime archive derive
+from AReaL, commit e37eed3313f26c35b481865ac814374e05c17955.
+https://github.com/areal-project/AReaL
+Apache License 2.0. The license is included in environment/LICENSE-AReaL and
+in the runtime archive. The starter uses round robin. The comparison runtime
+retains the upstream session and lease lifecycle and uses round robin for new sessions.
+
+Both images use the AReaL v2.1.1 SGLang runtime with PyTorch and Megatron under
+their respective licenses. At build time they download Qwen/Qwen3-0.6B
+(Apache License 2.0) and the main training split of openai/gsm8k (MIT License).
+The weight files and training parquet are installed in the images. Source and revisions:
+https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca
+https://huggingface.co/datasets/openai/gsm8k/tree/740312add88f781978c0658806c59bc2815b9866

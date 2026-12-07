@@ -104,9 +104,10 @@ def main():
         "    @staticmethod\n"
         f"{classifier}"
     )
-    shutil.copyfile(HERE / "requirements.txt", root / "requirements.txt")
-    for name in ("instruction.md", "smoke.py"):
-        shutil.copyfile(HERE / name, root / name)
+    shutil.copyfile(HERE / "environment/requirements.txt", root / "requirements.txt")
+    shutil.copyfile(HERE / "instruction.md", root / "instruction.md")
+    for name in ("smoke.py", "lease-contract.md"):
+        shutil.copyfile(HERE / "environment" / name, root / name)
 
 
 if __name__ == "__main__":

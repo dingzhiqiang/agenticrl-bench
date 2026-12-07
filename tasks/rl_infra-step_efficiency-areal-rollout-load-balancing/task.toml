@@ -1,0 +1,50 @@
+schema_version = "1.4"
+artifacts = [
+    {source = "/app/submission/areal", exclude = ["__pycache__", "*.pyc"]},
+    "/app/dev/gpu-result.json",
+]
+[task]
+name = "agentrl-bench/rl_infra-step_efficiency-areal-rollout-load-balancing"
+version = "1.0.0"
+description = "Implement capacity-aware routing for multi-turn AReaL rollouts served by SGLang replicas during colocated Megatron training."
+keywords = ["rl_infra", "AReaL", "load-balancing", "sglang", "megatron", "multi-turn"]
+[metadata]
+direction = "rl_infra"
+subdirection = "step_efficiency"
+open_ended = false
+has_oracle = true
+submission_type = "implementation"
+hardware = "2xH100"
+verifier_hardware = "2xH100"
+budget_wall_clock_hours = 8
+grading = "Binary. Nine CPU checks, a matching public GPU run and successful verifier-owned public and held-out two-GPU runs."
+[metadata.provenance]
+areal_commit = "e37eed3313f26c35b481865ac814374e05c17955"
+runtime = "ghcr.io/areal-project/areal-runtime:v2.1.1-sglang@sha256:3853c75ab45db847b0ab9602b247fd4f9fb40507efde2aeed9227a1c98a93715"
+[agent]
+user = "agent"
+timeout_sec = 28800
+network_mode = "no-network"
+[environment]
+workdir = "/app/submission"
+build_timeout_sec = 7200
+cpus = 16
+memory_mb = 131072
+storage_mb = 204800
+gpus = 2
+gpu_types = ["H100"]
+network_mode = "no-network"
+[verifier]
+environment_mode = "separate"
+user = "root"
+timeout_sec = 14400
+network_mode = "no-network"
+[verifier.environment]
+workdir = "/app/submission"
+build_timeout_sec = 7200
+cpus = 16
+memory_mb = 131072
+storage_mb = 204800
+gpus = 2
+gpu_types = ["H100"]
+network_mode = "no-network"

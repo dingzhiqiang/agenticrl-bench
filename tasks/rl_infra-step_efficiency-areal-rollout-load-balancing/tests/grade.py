@@ -69,6 +69,11 @@ def main():
     parser.add_argument(
         "--dev-receipt", type=Path, help="Public run receipt collected by verifier"
     )
+    parser.add_argument(
+        "--rerun-dev",
+        action="store_true",
+        help="Independently repeat the public workload before held-out verification",
+    )
     for key in ("repo", "model", "data", "output"):
         parser.add_argument(
             "--" + key, type=Path, default=os.environ.get("BENCH_" + key.upper())
@@ -99,13 +104,21 @@ def main():
             parser.error(
                 "Full grading requires --dev-receipt, --repo, --model, --data and a fresh --output; use --cpu-only for diagnosis"
             )
-        receipt = json.loads(args.dev_receipt.read_text())
+        receipt = {}
+        if args.dev_receipt.is_file():
+            try:
+                receipt = json.loads(args.dev_receipt.read_text())
+            except (OSError, ValueError):
+                pass
+        if not isinstance(receipt, dict):
+            receipt = {}
         hashes = {
             str(f.relative_to(root)): hashlib.sha256(f.read_bytes()).hexdigest()
             for f in sorted((root / "areal").rglob("*.py"))
         }
         if (
-            receipt.get("backends_ready") is False
+            not args.rerun_dev
+            and receipt.get("backends_ready") is False
             and receipt.get("submission_sha256") == hashes
             and receipt.get("workload") == "dev"
         ):
@@ -113,7 +126,10 @@ def main():
                 reward=None, gpu="Public SGLang warm-up failed before routing"
             )
         elif not (
-            receipt.get("passed") is True
+            (
+                receipt.get("passed") is True
+                or (args.rerun_dev and receipt.get("backends_ready") is False)
+            )
             and receipt.get("workload") == "dev"
             and receipt.get("run_id")
             and receipt.get("submission_sha256") == hashes
@@ -123,8 +139,11 @@ def main():
             )
         else:
             command = [
-                sys.executable,
-                str(Path(__file__).resolve().parents[1] / "bench"),
+                os.getenv("BENCH_GPU_PYTHON", sys.executable),
+                os.getenv(
+                    "BENCH_RUNNER",
+                    str(Path(__file__).resolve().parents[1] / "environment/bench"),
+                ),
                 "gpu",
                 "--workload",
                 "held-out",
@@ -133,25 +152,36 @@ def main():
             ]
             for key in ("repo", "model", "data", "output"):
                 command.extend(["--" + key, str(getattr(args, key))])
-            run = subprocess.run(command, stdout=sys.stderr)
-            result_path = args.output / "gpu-result.json"
-            hidden = (
-                json.loads(result_path.read_text()) if result_path.is_file() else {}
-            )
-            gpu_passed = (
-                run.returncode == 0
-                and hidden.get("passed") is True
-                and hidden.get("workload") == "held-out"
-                and bool(hidden.get("run_id"))
-                and hidden["run_id"] != receipt["run_id"]
-                and hidden.get("submission_sha256") == hashes
-            )
-            if not hidden or hidden.get("backends_ready") is False:
-                report.update(reward=None, gpu="Held-out GPU environment did not start")
-            else:
-                report.update(
-                    reward=float(gpu_passed), gpu="passed" if gpu_passed else "failed"
+            seen = {receipt["run_id"]}
+            for workload in ["dev", "held-out"] if args.rerun_dev else ["held-out"]:
+                output = args.output / workload if args.rerun_dev else args.output
+                command[command.index("--workload") + 1] = workload
+                command[command.index("--output") + 1] = str(output)
+                run = subprocess.run(command, stdout=sys.stderr)
+                result_path = output / "gpu-result.json"
+                result = (
+                    json.loads(result_path.read_text()) if result_path.is_file() else {}
                 )
+                if not result or result.get("backends_ready") is False:
+                    report.update(
+                        reward=None, gpu=f"{workload} GPU environment did not start"
+                    )
+                    break
+                run_id = result.get("run_id")
+                valid = (
+                    run.returncode == 0
+                    and result.get("passed") is True
+                    and result.get("workload") == workload
+                    and bool(run_id)
+                    and run_id not in seen
+                    and result.get("submission_sha256") == hashes
+                )
+                if not valid:
+                    report.update(reward=0.0, gpu=f"{workload} failed")
+                    break
+                seen.add(run_id)
+            else:
+                report.update(reward=1.0, gpu="passed")
     print(json.dumps(report, indent=2))
     return int(not report["reward"])
 

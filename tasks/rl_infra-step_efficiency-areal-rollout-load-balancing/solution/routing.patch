@@ -1,0 +1,47 @@
+--- a/areal/v2/inference_service/router/backend.py
++++ b/areal/v2/inference_service/router/backend.py
+@@ -12,6 +12,7 @@ IDs and never reuse them across sessions, as RouteClient does with UUIDs.
+ from __future__ import annotations
+ 
+ import asyncio
++import random
+ import uuid
+ from dataclasses import dataclass, field
+ from typing import Literal
+@@ -113,7 +114,6 @@ class Pool:
+     control_seq: int = -1
+     version: int = 0
+     last_command: SetPoolState | None = None
+-    round_robin_index: int = 0
+     sessions: dict[str, str] = field(default_factory=dict)
+     closed_sessions: set[str] = field(default_factory=set)
+     session_outstanding: dict[str, int] = field(default_factory=dict)
+@@ -182,11 +182,23 @@ class BackendRegistry:
+                 raise RoutingError("SESSION_CLOSED")
+             if pool.state != "READY":
+                 raise RoutingError(pool.state)
+-            candidates = [b for b in pool.backends.values() if b.healthy]
+-            if not candidates:
+-                raise RoutingError("UNAVAILABLE")
+-            backend = candidates[pool.round_robin_index % len(candidates)]
+-            pool.round_robin_index += 1
++            bound = pool.sessions.get(request.session_id)
++            if bound is not None:
++                backend = pool.backends[bound]
++                if not backend.healthy:
++                    raise RoutingError("UNAVAILABLE")
++            else:
++                candidates = [b for b in pool.backends.values() if b.healthy]
++                if not candidates:
++                    raise RoutingError("UNAVAILABLE")
++                minimum = min(b.outstanding / b.spec.capacity for b in candidates)
++                backend = random.choice(
++                    [
++                        b
++                        for b in candidates
++                        if b.outstanding / b.spec.capacity == minimum
++                    ]
++                )
+             response = LeaseResponse(
+                 lease_id=uuid.uuid4().hex,
+                 backend_id=backend.spec.backend_id,
