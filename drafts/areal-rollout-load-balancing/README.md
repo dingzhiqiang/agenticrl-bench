@@ -4,7 +4,7 @@ Implement a capacity-aware Router for multi-turn SGLang rollouts. The starter
 uses round robin. The submitted Router must select a healthy replica by
 outstanding leases divided by capacity and preserve session ownership.
 
-[Participant instructions](instruction.md) · [Two-GPU exercise](instruction_2gpu.md) · [Scored CPU cases](routing_cases.py) · [Calibration results](CALIBRATION.md)
+[Participant task and two-GPU command](instruction.md) · [Scored CPU cases](tests/routing_cases.py) · [Calibration results](CALIBRATION.md)
 
 ## Author reproduction
 
@@ -17,8 +17,8 @@ python -m pip install -r requirements.txt
 python prepare.py "$AREAL_REPO" "$WORK/starter"
 python prepare.py "$AREAL_REPO" "$WORK/reference" --reference
 (cd "$WORK/starter" && python smoke.py)
-python grade.py --cpu-only "$WORK/starter"
-python grade.py --cpu-only "$WORK/reference"
+python tests/grade.py --cpu-only "$WORK/starter"
+python tests/grade.py --cpu-only "$WORK/reference"
 ```
 
 The starter's smoke test passes. Its nine scored cases fail and the grader
@@ -36,7 +36,7 @@ output paths. The author controls the runner and collects both receipts.
 
 ```bash
 ./bench gpu --workload dev --submission "$submission" --output "$results/dev"
-python grade.py "$submission" --dev-receipt "$results/dev/gpu-result.json" --output "$results/held-out"
+python tests/grade.py "$submission" --dev-receipt "$results/dev/gpu-result.json" --output "$results/held-out"
 ```
 
 Full credit requires nine passing CPU cases and successful public and held-out

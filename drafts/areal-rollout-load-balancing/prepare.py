@@ -105,7 +105,7 @@ def main():
         f"{classifier}"
     )
     shutil.copyfile(HERE / "requirements.txt", root / "requirements.txt")
-    for name in ("instruction.md", "instruction_2gpu.md", "smoke.py"):
+    for name in ("instruction.md", "smoke.py"):
         shutil.copyfile(HERE / name, root / name)
 
 
