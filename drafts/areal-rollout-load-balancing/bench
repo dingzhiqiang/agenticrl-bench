@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Run the submitted routing code on an isolated two-GPU verifier node."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from uuid import uuid4
+
+HERE = Path(__file__).resolve().parent
+COMMIT = "e37eed3313f26c35b481865ac814374e05c17955"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["gpu"])
+    parser.add_argument("--workload", choices=["dev", "held-out"], required=True)
+    parser.add_argument("--submission", type=Path, default=Path.cwd())
+    for key in ("repo", "model", "data", "output"):
+        parser.add_argument(
+            "--" + key, type=Path, default=os.environ.get("BENCH_" + key.upper())
+        )
+    args = parser.parse_args()
+    for key in ("repo", "model", "data", "output"):
+        if getattr(args, key) is None:
+            parser.error(f"Supply --{key} or BENCH_{key.upper()}")
+    if not (args.data / "train-00000-of-00001.parquet").is_file():
+        parser.error("--data must contain the offline GSM8K train parquet")
+    args.output.parent.mkdir(exist_ok=True, parents=True)
+    subprocess.run(
+        [
+            sys.executable,
+            str(HERE / "pilot/prepare_pilot.py"),
+            "--repo",
+            str(args.repo),
+            "--commit",
+            COMMIT,
+            "--submission",
+            str(args.submission),
+            "--output",
+            str(args.output),
+        ],
+        check=True,
+    )
+    output = args.output.resolve()
+    shutil.copytree(
+        HERE / "pilot", output / "pilot", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PILOT_")}
+    env.update(
+        PILOT_PHASE="both", PILOT_TRAIN_ENGINE="megatron", BENCH_WORKLOAD=args.workload
+    )
+    with (output / "gpu.log").open("w") as log:
+        result = subprocess.run(
+            [
+                "bash",
+                str(output / "pilot/run_pilot.sh"),
+                str(output),
+                str(args.model.resolve()),
+                str(args.data.resolve()),
+            ],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    train = output / "train/verification.json"
+    passed = (
+        result.returncode == 0
+        and train.exists()
+        and json.loads(train.read_text())["passed"]
+        and all((output / f"replay/busy-{index}.json").is_file() for index in (0, 1))
+        and (output / "replay/paired-replay.json").is_file()
+    )
+    receipt = {
+        "workload": args.workload,
+        "run_id": uuid4().hex,
+        "passed": passed,
+        "backends_ready": (output / "replay/backends-ready").is_file(),
+        "submission_sha256": json.loads((output / "provenance.json").read_text())[
+            "submission_sha256"
+        ],
+    }
+    (output / "gpu-result.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print(
+        json.dumps(
+            {"output": str(output), "run_id": receipt["run_id"], "passed": passed}
+        )
+    )
+    return int(not passed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

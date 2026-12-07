@@ -1,0 +1,113 @@
+"""Export the participant workspace or the author reference from local AReaL Git."""
+
+import argparse
+import ast
+import shutil
+import subprocess
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROUTER = "areal/v2/inference_service/router"
+CLIENT = f"{ROUTER}/client.py"
+BACKEND = f"{ROUTER}/backend.py"
+SGLANG = "areal/engine/sglang_remote.py"
+BASE = "e37eed3313f26c35b481865ac814374e05c17955"
+
+
+def source(repo, revision, path):
+    return subprocess.check_output(
+        ["git", "-C", str(repo), "show", f"{revision}:{path}"], text=True
+    )
+
+
+def replace_once(root, path, original, replacement):
+    file = root / path
+    contents = file.read_text()
+    if contents.count(original) != 1:
+        raise ValueError(f"Expected a single edit location in {path}")
+    file.write_text(contents.replace(original, replacement, 1))
+
+
+def method(contents, class_name, method_name):
+    cls = next(
+        node
+        for node in ast.parse(contents).body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
+    )
+    node = next(node for node in cls.body if getattr(node, "name", None) == method_name)
+    return "".join(
+        contents.splitlines(keepends=True)[node.lineno - 1 : node.end_lineno]
+    )
+
+
+def materialize(repo, root):
+    files = (
+        f"{ROUTER}/app.py",
+        f"{ROUTER}/backend.py",
+        CLIENT,
+        f"{ROUTER}/config.py",
+        f"{ROUTER}/state.py",
+        f"{ROUTER}/strategies.py",
+        "areal/utils/logging.py",
+        SGLANG,
+    )
+    for path in files:
+        file = root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(source(repo, BASE, path))
+    # The CPU subset uses namespace packages and the actual Router modules without
+    # importing the full AReaL training and inference installations.
+
+
+def use_starter_policy(root):
+    code = (root / BACKEND).read_text()
+    start = code.index("            bound = pool.sessions.get(request.session_id)")
+    end = code.index("            response = LeaseResponse(", start)
+    replace_once(
+        root,
+        BACKEND,
+        code[start:end],
+        """            candidates = [b for b in pool.backends.values() if b.healthy]
+            if not candidates:
+                raise RoutingError("UNAVAILABLE")
+            backend = candidates[pool.round_robin_index % len(candidates)]
+            pool.round_robin_index += 1
+""",
+    )
+    replace_once(root, BACKEND, "import random\n", "")
+    replace_once(
+        root,
+        BACKEND,
+        "    last_command: SetPoolState | None = None\n",
+        "    last_command: SetPoolState | None = None\n    round_robin_index: int = 0\n",
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("areal_repo", type=Path)
+    parser.add_argument("output", type=Path, help="A new directory for the task")
+    parser.add_argument("--reference", action="store_true", help="Author's solved tree")
+    args = parser.parse_args()
+    repo, root = args.areal_repo.resolve(), args.output.resolve()
+    root.mkdir(parents=True, exist_ok=False)
+    materialize(repo, root)
+    if not args.reference:
+        use_starter_policy(root)
+    adapter = root / SGLANG
+    classifier = method(adapter.read_text(), "SGLangBackend", "is_generation_rejection")
+    adapter.write_text(
+        "# SPDX-License-Identifier: Apache-2.0\n\n"
+        '"""CPU portion of the SGLang generation adapter for the rollout task."""\n\n'
+        "import json\n\n"
+        "class SGLangBackend:\n"
+        "    @staticmethod\n"
+        f"{classifier}"
+    )
+    shutil.copyfile(HERE / "requirements.txt", root / "requirements.txt")
+    for name in ("instruction.md", "instruction_2gpu.md", "smoke.py"):
+        shutil.copyfile(HERE / name, root / name)
+
+
+if __name__ == "__main__":
+    main()
