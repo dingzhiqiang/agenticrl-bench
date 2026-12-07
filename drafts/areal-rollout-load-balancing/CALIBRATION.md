@@ -2,28 +2,35 @@
 
 ## CPU results
 
-The four columns follow the scored cases in [routing_cases.py](routing_cases.py).
-Each of the four cases has a control submission that fails only that case.
+The grader runs and reports nine CPU cases independently. With the original
+16 calibration trees, combining the nine verdicts under the earlier four
+headings reproduced every earlier group result. Four additional controls
+bring the calibration set to 20 trees. For each case below, the named error
+failed that case and passed the other eight.
 
-| Submission | Reuse released capacity | Concurrent weighted admission | Session through weight update | Fence uncertain session |
-| --- | --- | --- | --- | --- |
-| Unchanged round-robin starter | Fail | Fail | Fail | Fail |
-| Round robin with session affinity | Fail | Fail | Fail | Fail |
-| Pinned reference | Pass | Pass | Pass | Pass |
-| Lost release cannot recover over an independent connection | Fail | Pass | Pass | Pass |
-| Only compare the first two healthy replicas | Pass | Fail | Pass | Pass |
-| Send generation on an acquire reply returned after pause | Pass | Pass | Fail | Pass |
-| Previously frozen agent submission | Pass | Pass | Pass | Fail |
+| # | Grader case | Error isolated by this case |
+| --- | --- | --- |
+| 1 | `equal_capacity_balancing` | A sessionless arrival always takes the first healthy replica. |
+| 2 | `recover_lost_release` | Release cannot recover after the original connector closes. |
+| 3 | `release_rejected_generation` | The classifier recognizes text overflow but misses expanded multimodal overflow. |
+| 4 | `weighted_replica_selection` | The Router considers only the first two healthy replicas. |
+| 5 | `concurrent_weighted_admission` | A duplicate acquire can recover only the most recently admitted request. |
+| 6 | `session_affinity` | A bound session changes owners when its replica becomes unhealthy. |
+| 7 | `weight_update_routing` | The sender uses an acquire reply from before the pause to generate. |
+| 8 | `fence_ambiguous_generation` | The classifier treats every HTTP 400 as a confirmed rejection. |
+| 9 | `fence_unconfirmed_release` | The frozen agent retries release after an explicit HTTP 409 STALE_RUN. |
 
-The frozen agent sent release twice after an explicit HTTP 409 `STALE_RUN`;
-the contract requires one attempt. This was a regrade of an existing submission.
+| Submission | CPU cases passed | Result |
+| --- | --- | --- |
+| Unchanged starter | 0/9 | All nine cases failed. |
+| Round robin with session affinity | 1/9 | Only the session affinity case passed. |
+| Pinned reference | 9/9 | Ready for GPU verification. |
+| Previously frozen agent submission | 8/9 | Only the release-confirmation case failed. |
 
-Sixteen source trees were checked. Other controls included always choosing the
-first or last replica on a valid tie, and starting release on an independent
-connection. All three passed. Additional negative controls exercised raw-count
-routing, always preferring the larger capacity, lifetime counts, missing
-affinity, rejection of an existing acquire while paused and text-only overflow
-classification.
+The frozen submission was regraded from its existing source. Always choosing
+the first or last replica on a valid tie and starting release on an independent
+connection each passed 9/9. Case counts are diagnostic; full credit also
+requires successful public and held-out GPU runs.
 
 ## Real two-GPU replay
 
@@ -54,4 +61,4 @@ Both replicas registered and the Router reached READY v0. Both SGLang
 schedulers then reported a CUDA kernel image unavailable for the device;
 standalone warm-up reproduced the error with that runtime. The two completed
 training steps and both replicas' v1/v2 weight receipts are still unverified.
-The reference has a CPU result of 4/4 and no verified full-task score.
+The reference has a CPU result of 9/9 and no verified full-task score.

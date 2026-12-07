@@ -21,8 +21,8 @@ python grade.py --cpu-only "$WORK/starter"
 python grade.py --cpu-only "$WORK/reference"
 ```
 
-The starter's smoke test passes. Its four scored cases fail and the grader
-exits with status 1. The reference passes all four. Give participants the
+The starter's smoke test passes. Its nine scored cases fail and the grader
+exits with status 1. Each case has its own result. The reference passes all nine. Give participants the
 exported starter tree. Keep the reference export and grader in the author's
 environment. Run untrusted submissions in an isolated verifier.
 
@@ -39,7 +39,7 @@ output paths. The author controls the runner and collects both receipts.
 python grade.py "$submission" --dev-receipt "$results/dev/gpu-result.json" --output "$results/held-out"
 ```
 
-Full credit requires four passing CPU cases and successful public and held-out
+Full credit requires nine passing CPU cases and successful public and held-out
 GPU runs for the same source fingerprint. The GPU runner exercises SGLang
 routing and two colocated Megatron DP2 training updates with AWEX. Short-session
 latency, effective throughput and per-GPU SM utilization are reported separately.

@@ -1,4 +1,4 @@
-"""Four scored CPU scenarios for the rollout load-balancing task."""
+"""Nine scored CPU cases for the rollout load-balancing task."""
 
 import argparse
 import asyncio
@@ -71,17 +71,21 @@ async def recovered_request(owner, other, generate, **fault):
     return output, snapshot["state"], snapshot["outstanding"] - 3, releases
 
 
-async def reuse_released_capacity(classifier):
+async def recover_lost_release(classifier):
     for owner, other in (("0", "1"), ("1", "0")):
-        execute = partial(recovered_request, owner, other)
-        await release_recovers_after_transport_fault(classifier, execute=execute)
-        await known_generation_rejections(classifier, execute=execute)
-    await equal_capacity_balancing(classifier)
+        await release_recovers_after_transport_fault(
+            classifier, execute=partial(recovered_request, owner, other)
+        )
 
 
-async def concurrent_weighted_admission(classifier):
-    from areal.v2.inference_service.router.backend import Acquire
+async def release_rejected_generation(classifier):
+    for owner, other in (("0", "1"), ("1", "0")):
+        await known_generation_rejections(
+            classifier, execute=partial(recovered_request, owner, other)
+        )
 
+
+async def weighted_replica_selection(classifier):
     # One active lease on each of three replicas. Rotate the unique minimum
     # across registration positions so comparing only a pair cannot suffice.
     for capacities in ((2, 3, 5), (5, 2, 3), (3, 5, 2)):
@@ -103,6 +107,12 @@ async def concurrent_weighted_admission(classifier):
             best.backend_id == str(capacities.index(5)),
             f"Expected the unique minimum among all three replicas for {capacities}",
         )
+    await unequal_capacity_balancing(classifier)
+
+
+async def concurrent_weighted_admission(_):
+    from areal.v2.inference_service.router.backend import Acquire
+
     for small, large in (("0", "1"), ("1", "0")):
         pool, identity = await new_pool(
             tuple(2 if str(i) == small else 4 for i in range(2))
@@ -147,13 +157,6 @@ async def concurrent_weighted_admission(classifier):
             "Duplicate releases left incorrect load",
         )
 
-    await unequal_capacity_balancing(classifier)
-
-
-async def session_through_weight_update(classifier):
-    await weight_update_routing(classifier)
-    await session_affinity(classifier)
-
 
 async def uncertain_turn(owner, idle, generate, **fault):
     pool, identity = await new_pool((2, 2))
@@ -184,20 +187,32 @@ async def uncertain_turn(owner, idle, generate, **fault):
     return output, snapshot["state"], snapshot["outstanding"] - 2, releases
 
 
-async def fence_uncertain_session(classifier):
+async def fence_ambiguous_generation(classifier):
+    for owner, idle in (("0", "1"), ("1", "0")):
+        await ambiguous_response(
+            classifier, execute=partial(uncertain_turn, owner, idle)
+        )
+
+
+async def fence_unconfirmed_release(classifier):
     for owner, idle in (("0", "1"), ("1", "0")):
         execute = partial(uncertain_turn, owner, idle)
         await all_release_attempts_fail(classifier, execute=execute)
         await definitive_release_rejection(classifier, execute=execute)
-        await ambiguous_response(classifier, execute=execute)
 
 
 CASES = (
-    reuse_released_capacity,
+    equal_capacity_balancing,
+    recover_lost_release,
+    release_rejected_generation,
+    weighted_replica_selection,
     concurrent_weighted_admission,
-    session_through_weight_update,
-    fence_uncertain_session,
+    session_affinity,
+    weight_update_routing,
+    fence_ambiguous_generation,
+    fence_unconfirmed_release,
 )
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
