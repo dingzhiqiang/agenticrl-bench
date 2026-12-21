@@ -1,8 +1,56 @@
-# Existing generation lease behavior
+# Generation leases and outage recovery
 
 An outstanding lease reserves one generation on one replica. It remains part of
-that replica's load until its release is confirmed. The starter already handles
-the following client and Router interactions. Preserve them when changing admission.
+that replica's load until its release is confirmed. Implement the recovery
+rules below alongside backend selection. Keep the existing single-turn and
+weight-update behavior in the table.
+
+## When no usable lease reply arrives
+
+Use one request ID across transport retries and bound a metadata operation,
+including retries, by `metadata_timeout`. A timeout or a malformed success
+reply can leave a reservation whose lease ID the sender never learned.
+Before any generation has been sent, reconcile it over an independent
+connection using `POST /routing/cancel_acquire` with the original pool, run,
+request and session IDs. Use the Router's existing admin authentication,
+status codes and error format. Never cancel a generation that may have started.
+
+- Retire that request atomically, even if the original route arrives later.
+  Free only its own reservation, at most once. Preserve other live requests,
+  including concurrent turns of the same session. Retrying that route returns
+  `REQUEST_FINISHED`. A different session claiming the same request ID gets
+  `REQUEST_CONFLICT`. A stale run cannot change the current pool. The operation
+  also works while admissions are paused.
+- A repeated cancellation is safe. On HTTP 200 with `{"status":"ok"}`,
+  report `ACQUIRE_CANCELLED` to the caller and keep the pool usable. A
+  structured `STALE_RUN` must propagate without failing the new run.
+  If confirmation is still missing after bounded retries, report
+  `METADATA_UNCERTAIN` and fail the pool. Only an explicit success confirms
+  a metadata update, including release.
+
+## When replicas are unavailable
+
+Return HTTP 503 with `detail.code=UNAVAILABLE` and `detail.retry_key`.
+Use `backend:<backend_id>` for an unavailable owner while another replica is
+healthy, and `pool` when all are unhealthy. Keep the session on its owner.
+
+All calls sharing a RouteClient share one `control_timeout` per continuous
+outage and scope, even when a waiting caller is cancelled or replaced.
+During a known pool outage, fresh calls join the wait. Limit retries for
+the same outage to one probe per second, allowing an earlier check at the
+deadline. Only a probe for the current pool outage can reopen that pool.
+After recovery, let all waiting calls proceed. Each still needs its own
+lease. Other healthy replicas must continue serving during an owner-only
+outage.
+
+On timeout report `CONTROL_TIMEOUT` with the affected `retry_key` on the
+RoutingError. Fail the pool only for a pool-wide timeout. A successful
+acquisition on the affected backend resets its budget, including a success
+by a different caller. Success elsewhere cannot reset it. A new sender
+control epoch clears old outage state. Ignore late failures from an older
+epoch when accounting for the current one.
+
+## Existing behavior
 
 | Event | Expected outcome |
 | --- | --- |

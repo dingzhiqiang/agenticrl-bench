@@ -2,6 +2,8 @@ AReaL rollout load balancing
 
 The starter, the reference routing patch and the comparison runtime archive derive
 from AReaL, commit e37eed3313f26c35b481865ac814374e05c17955.
+The routing patch also incorporates the Router changes from AReaL commit
+a6fc45e3346328cbfdbd55de9d9018fca367b02d (PR #2073).
 https://github.com/areal-project/AReaL
 Apache License 2.0. The license is included in environment/LICENSE-AReaL and
 in the runtime archive. The starter uses round robin. The comparison runtime

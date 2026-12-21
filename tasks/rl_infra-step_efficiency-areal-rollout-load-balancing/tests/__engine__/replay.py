@@ -38,7 +38,7 @@ async def routing_error(call, code):
         raise Regression(f"Expected {code}, operation succeeded")
 
 
-async def new_pool(capacities=(1, 4)):
+async def new_pool(capacities=(1, 4), *, registry=None):
     from areal.v2.inference_service.router.backend import (
         BackendRegistry,
         BackendSpec,
@@ -46,7 +46,7 @@ async def new_pool(capacities=(1, 4)):
         SetPoolState,
     )
 
-    backend = BackendRegistry()
+    backend = BackendRegistry() if registry is None else registry
     identity = {"pool_id": uuid4().hex, "run_id": uuid4().hex}
     await backend.register(
         RegisterBackends(
@@ -430,6 +430,8 @@ async def loopback_router(
         nonlocal first_release_transport
         body = await request.json()
         releases.append(body)
+        if release_fault == "pending":
+            return web.json_response({"status": "pending"})
         if release_fault == "all":
             return web.Response(status=502)
         if release_fault == "stale-run":
@@ -540,15 +542,17 @@ async def release_recovers_after_transport_fault(load_classifier, *, execute):
 
 
 async def all_release_attempts_fail(_, *, execute):
-    output, state, count, releases = await execute(
-        lambda: ("tokens", "completed"), release_fault="all"
-    )
-    expect(
-        (output, state, count) == (("RoutingError", "EXECUTION_UNCERTAIN"), "FAILED", 1)
-        and releases
-        and all(outcome == "completed" for outcome in releases),
-        f"Unconfirmed release was treated as terminal: {output, state, count, releases}",
-    )
+    for fault in ("all", "pending"):
+        output, state, count, releases = await execute(
+            lambda: ("tokens", "completed"), release_fault=fault
+        )
+        expect(
+            (output, state, count)
+            == (("RoutingError", "EXECUTION_UNCERTAIN"), "FAILED", 1)
+            and releases
+            and all(outcome == "completed" for outcome in releases),
+            f"Unconfirmed release ({fault}) was treated as terminal: {output, state, count, releases}",
+        )
 
 
 async def definitive_release_rejection(_, *, execute):

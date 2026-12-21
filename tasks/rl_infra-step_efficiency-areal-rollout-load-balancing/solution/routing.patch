@@ -1,12 +1,56 @@
+--- a/areal/v2/inference_service/router/app.py
++++ b/areal/v2/inference_service/router/app.py
+@@ -286,7 +286,10 @@
+     @app.exception_handler(RoutingError)
+     async def routing_error_handler(request: Request, exc: RoutingError):
+         status = 503 if exc.code in ("PAUSED", "UNAVAILABLE", "FAILED") else 409
+-        return JSONResponse(status_code=status, content={"detail": {"code": exc.code}})
++        detail = {"code": exc.code}
++        if exc.retry_key is not None:
++            detail["retry_key"] = exc.retry_key
++        return JSONResponse(status_code=status, content={"detail": detail})
+
+     @app.post("/routing/backends/register", response_model=StatusResponse)
+     async def register_backends(body: RegisterBackends, request: Request):
+@@ -298,6 +301,12 @@
+     async def release_backend(body: Release, request: Request):
+         _require_admin_key(request, config.admin_api_key)
+         await backend_registry.release(body)
++        return StatusResponse(status="ok")
++
++    @app.post("/routing/cancel_acquire", response_model=StatusResponse)
++    async def cancel_backend_acquire(body: Acquire, request: Request):
++        _require_admin_key(request, config.admin_api_key)
++        await backend_registry.cancel_acquire(body)
+         return StatusResponse(status="ok")
+
+     @app.post("/routing/close_session", response_model=StatusResponse)
 --- a/areal/v2/inference_service/router/backend.py
 +++ b/areal/v2/inference_service/router/backend.py
-@@ -14,4 +14,5 @@
+@@ -12,6 +12,7 @@
+ from __future__ import annotations
+
  import asyncio
 +import random
  import uuid
  from dataclasses import dataclass, field
  from typing import Literal
-@@ -113,7 +114,6 @@ class Pool:
+@@ -21,11 +22,13 @@
+
+ PoolState = Literal["PAUSED", "READY", "FAILED", "CLOSED"]
+ ReleaseOutcome = Literal["completed", "aborted", "failed", "not_sent"]
++POOL_RETRY_KEY = "pool"
+
+
+ class RoutingError(Exception):
+-    def __init__(self, code: str, message: str = ""):
++    def __init__(self, code: str, message: str = "", *, retry_key: str | None = None):
+         self.code = code
++        self.retry_key = retry_key
+         super().__init__(message or code)
+
+
+@@ -113,7 +116,6 @@
      control_seq: int = -1
      version: int = 0
      last_command: SetPoolState | None = None
@@ -14,7 +58,7 @@
      sessions: dict[str, str] = field(default_factory=dict)
      closed_sessions: set[str] = field(default_factory=set)
      session_outstanding: dict[str, int] = field(default_factory=dict)
-@@ -182,11 +182,23 @@ class BackendRegistry:
+@@ -182,11 +184,28 @@
                  raise RoutingError("SESSION_CLOSED")
              if pool.state != "READY":
                  raise RoutingError(pool.state)
@@ -27,11 +71,16 @@
 +            if bound is not None:
 +                backend = pool.backends[bound]
 +                if not backend.healthy:
-+                    raise RoutingError("UNAVAILABLE")
++                    raise RoutingError(
++                        "UNAVAILABLE",
++                        retry_key=f"backend:{bound}"
++                        if any(b.healthy for b in pool.backends.values())
++                        else POOL_RETRY_KEY,
++                    )
 +            else:
 +                candidates = [b for b in pool.backends.values() if b.healthy]
 +                if not candidates:
-+                    raise RoutingError("UNAVAILABLE")
++                    raise RoutingError("UNAVAILABLE", retry_key=POOL_RETRY_KEY)
 +                minimum = min(b.outstanding / b.spec.capacity for b in candidates)
 +                backend = random.choice(
 +                    [
@@ -43,3 +92,358 @@
              response = LeaseResponse(
                  lease_id=uuid.uuid4().hex,
                  backend_id=backend.spec.backend_id,
+@@ -207,24 +226,48 @@
+     async def release(self, request: Release) -> None:
+         async with self._lock:
+             pool = self._pool(request.pool_id, request.run_id)
+-            lease = pool.leases.pop(request.lease_id, None)
+-            if lease is None:
+-                # Release is idempotent even after its reply is lost. Unknown
+-                # IDs are harmless within the validated pool/run: only an
+-                # active lease can decrement a backend's outstanding count.
+-                return
+-            del pool.requests[lease.request.request_id]
+-            pool.backends[lease.response.backend_id].outstanding -= 1
+-            session_id = lease.request.session_id
+-            if session_id not in pool.closed_sessions:
+-                pool.finished_requests[lease.request.request_id] = session_id
+-                if session_id is not None:
+-                    pool.session_finished_requests.setdefault(session_id, set()).add(
+-                        lease.request.request_id
+-                    )
+-            if session_id is not None:
+-                pool.session_outstanding[session_id] -= 1
+-            self._remove_closed_binding(pool, session_id)
++            # Only an active lease can decrement a backend's outstanding count.
++            if lease := pool.leases.get(request.lease_id):
++                self._release_lease(pool, lease)
++
++    async def cancel_acquire(self, request: Acquire) -> None:
++        """Fence a request whose sender did not start backend generation."""
++        async with self._lock:
++            pool = self._pool(request.pool_id, request.run_id)
++            if pool.state == "CLOSED":
++                return
++            lease = pool.requests.get(request.request_id)
++            if lease is not None:
++                if lease.request != request:
++                    raise RoutingError("REQUEST_CONFLICT")
++                self._release_lease(pool, lease)
++                return
++            if request.request_id in pool.finished_requests:
++                if pool.finished_requests[request.request_id] != request.session_id:
++                    raise RoutingError("REQUEST_CONFLICT")
++                return
++            # Record retirement even if the original acquire has not arrived.
++            self._finish_request(pool, request)
++
++    def _release_lease(self, pool: Pool, lease: Lease) -> None:
++        del pool.leases[lease.response.lease_id]
++        del pool.requests[lease.request.request_id]
++        pool.backends[lease.response.backend_id].outstanding -= 1
++        self._finish_request(pool, lease.request)
++        session_id = lease.request.session_id
++        if session_id is not None:
++            pool.session_outstanding[session_id] -= 1
++        self._remove_closed_binding(pool, session_id)
++
++    @staticmethod
++    def _finish_request(pool: Pool, request: Acquire) -> None:
++        if request.session_id in pool.closed_sessions:
++            return
++        pool.finished_requests[request.request_id] = request.session_id
++        if request.session_id is not None:
++            pool.session_finished_requests.setdefault(request.session_id, set()).add(
++                request.request_id
++            )
+
+     @staticmethod
+     def _remove_closed_binding(pool: Pool, session_id: str | None) -> None:
+--- a/areal/v2/inference_service/router/client.py
++++ b/areal/v2/inference_service/router/client.py
+@@ -5,6 +5,7 @@
+ from __future__ import annotations
+
+ import asyncio
++import random
+ import time
+ import uuid
+ from collections.abc import Awaitable, Callable
+@@ -16,12 +17,20 @@
+
+ import aiohttp
+ import requests
++from pydantic import ValidationError
+
+ from areal.utils import logging
+-from areal.v2.inference_service.router.backend import LeaseResponse, RoutingError
++from areal.v2.inference_service.router.backend import (
++    POOL_RETRY_KEY,
++    LeaseResponse,
++    RoutingError,
++)
+
+ logger = logging.getLogger("BackendRouter")
+
++_ROUTE_PROBE_INTERVAL = 1.0
++_METADATA_ATTEMPT_TIMEOUT = 5.0
++_METADATA_RETRY_DELAY = 0.1
+ T = TypeVar("T")
+ current_backend_session: ContextVar[str | None] = ContextVar(
+     "backend_session", default=None
+@@ -79,6 +88,8 @@
+         self._closed: set[str] = set()
+         self._failed = False
+         self._tasks: set[asyncio.Task] = set()
++        self._probe_at: dict[str, float] = {}
++        self._unavailable_until: dict[str, float] = {}
+
+     def set_sender_state(self, paused: bool, control_seq: int) -> None:
+         with self._lock:
+@@ -88,46 +99,143 @@
+                 raise RoutingError("STALE_CONTROL")
+             if self._failed and not paused:
+                 raise RoutingError("FAILED")
++            if control_seq != self._control_seq:
++                self._probe_at.clear()
++                self._unavailable_until.clear()
+             self._paused = paused
+             self._control_seq = control_seq
++
++    def _claim_route_probe(
++        self, retry_key: str | None
++    ) -> tuple[float, dict[str, float]]:
++        keys = (POOL_RETRY_KEY,)
++        if retry_key is not None and retry_key != POOL_RETRY_KEY:
++            keys += (retry_key,)
++        with self._lock:
++            now = time.monotonic()
++            active = [key for key in keys if key in self._probe_at]
++            if not active:
++                return 0.0, {}
++            wait = max(self._probe_at[key] - now for key in active)
++            if wait > 0:
++                return wait, {}
++            due = now + _ROUTE_PROBE_INTERVAL + random.uniform(0, 0.25)
++            claimed = dict.fromkeys(active, due)
++            self._probe_at.update(claimed)
++            return 0.0, claimed
++
++    def _record_route_probe(
++        self,
++        seq: int,
++        claimed: dict[str, float],
++        *,
++        retry_key: str | None = None,
++        backend_id: str | None = None,
++    ) -> bool:
++        opened = []
++        timed_out = False
++        with self._lock:
++            if seq != self._control_seq or self._paused or self._failed:
++                return False
++            for key, due in claimed.items():
++                # A backend-scoped response proves the pool is serving others.
++                if key != retry_key and self._probe_at.get(key) == due:
++                    opened.append(key)
++            # A fresh caller can acquire a recovered backend without probing it.
++            if backend_id is not None:
++                key = f"backend:{backend_id}"
++                if key not in claimed and key in self._probe_at:
++                    opened.append(key)
++            for key in opened:
++                self._probe_at.pop(key)
++                self._unavailable_until.pop(key, None)
++            deferred = retry_key is not None and retry_key not in self._probe_at
++            if retry_key is not None:
++                now = time.monotonic()
++                deadline = self._unavailable_until.setdefault(
++                    retry_key, now + self.control_timeout
++                )
++                timed_out = now >= deadline
++                if deferred:
++                    self._probe_at[retry_key] = min(
++                        now + _ROUTE_PROBE_INTERVAL, deadline
++                    )
++                elif not timed_out:
++                    self._probe_at[retry_key] = min(self._probe_at[retry_key], deadline)
++        for key in opened:
++            logger.info("Router admission probe reopened scope=%s", key)
++        if deferred:
++            logger.info("Router admission probe deferred scope=%s", retry_key)
++        return timed_out
+
+     async def _post(
+         self, session: aiohttp.ClientSession, path: str, body: dict
+     ) -> dict:
+         deadline = time.monotonic() + self.metadata_timeout
+         attempts = 0
+-        while True:
++        error_type = "TimeoutError"
++        while (remaining := deadline - time.monotonic()) > 0:
+             attempts += 1
++            attempt_timeout = min(_METADATA_ATTEMPT_TIMEOUT, remaining)
+             try:
+-                async with session.post(
+-                    self.router_addr + path,
+-                    json=body,
+-                    headers=self.headers,
+-                    timeout=aiohttp.ClientTimeout(
+-                        total=min(5.0, self.metadata_timeout)
+-                    ),
+-                ) as response:
++                async with (
++                    asyncio.timeout(attempt_timeout),
++                    session.post(
++                        self.router_addr + path,
++                        json=body,
++                        headers=self.headers,
++                        timeout=aiohttp.ClientTimeout(total=attempt_timeout),
++                    ) as response,
++                ):
+                     data = await response.json()
++                    if not isinstance(data, dict):
++                        raise ValueError(
++                            "Router metadata response is not a JSON object"
++                        )
+                     if response.status == 200:
++                        if path != "/route" and data.get("status") != "ok":
++                            raise ValueError(
++                                "Router metadata update was not acknowledged"
++                            )
+                         return data
+                     detail = data.get("detail", {})
+-                    if isinstance(detail, dict) and "code" in detail:
+-                        raise RoutingError(detail["code"])
++                    code = detail.get("code") if isinstance(detail, dict) else None
++                    if isinstance(code, str) and code:
++                        key = detail.get("retry_key")
++                        raise RoutingError(
++                            code,
++                            retry_key=key if isinstance(key, str) else None,
++                        )
+                     response.raise_for_status()
+                     raise RoutingError("INVALID_RESPONSE")
+             except (TimeoutError, aiohttp.ClientError, ValueError, RuntimeError) as exc:
+-                if time.monotonic() >= deadline:
+-                    # Exception text can contain request URLs or credentials.
+-                    logger.warning(
+-                        "Router metadata request exhausted retries: "
+-                        "operation=%s attempts=%d error_type=%s session_closed=%s",
+-                        path,
+-                        attempts,
+-                        type(exc).__name__,
+-                        session.closed,
+-                    )
+-                    raise RoutingError("METADATA_UNCERTAIN") from None
+-                await asyncio.sleep(0.1)
++                error_type = type(exc).__name__
++                if deadline - time.monotonic() <= _METADATA_RETRY_DELAY:
++                    break
++                await asyncio.sleep(_METADATA_RETRY_DELAY)
++        # Exception text can contain request URLs or credentials.
++        logger.warning(
++            "Router metadata request exhausted retries: "
++            "operation=%s attempts=%d error_type=%s session_closed=%s",
++            path,
++            attempts,
++            error_type,
++            session.closed,
++        )
++        raise RoutingError("METADATA_UNCERTAIN")
++
++    async def _cancel_uncertain_acquire(
++        self, session: aiohttp.ClientSession, request: dict
++    ) -> None:
++        try:
++            # A separate connector can reconcile a lost response from the data
++            # connector. No backend generation was scheduled for this ID.
++            async with aiohttp.ClientSession() as metadata_session:
++                await self._post(metadata_session, "/routing/cancel_acquire", request)
++        except RoutingError as exc:
++            if exc.code != "STALE_RUN":
++                await self.fail_pool(session)
++            raise
+
+     async def release(
+         self, session: aiohttp.ClientSession, lease: LeaseResponse, outcome: str
+@@ -244,7 +352,7 @@
+         execution: Execution,
+         generate: Callable[[LeaseResponse], Awaitable[tuple[T, str]]],
+     ) -> tuple[T, int]:
+-        unavailable: tuple[int, float] | None = None
++        retry_key: str | None = None
+         while True:
+             with self._lock:
+                 closed = execution.session_id in self._closed
+@@ -256,8 +364,12 @@
+                 raise RoutingError("FAILED")
+             if paused:
+                 # Intentional training pauses do not consume the health budget.
+-                unavailable = None
++                retry_key = None
+                 await asyncio.sleep(0.05)
++                continue
++            delay, claimed = self._claim_route_probe(retry_key)
++            if delay > 0:
++                await asyncio.sleep(delay)
+                 continue
+             # The ID is reused by _post's HTTP retries, never by a second generate.
+             request = {
+@@ -267,12 +379,15 @@
+                 "session_id": execution.session_id,
+             }
+             try:
+-                lease = LeaseResponse.model_validate(
+-                    await self._post(session, "/route", request)
+-                )
++                try:
++                    lease = LeaseResponse.model_validate(
++                        await self._post(session, "/route", request)
++                    )
++                except ValidationError as exc:
++                    raise RoutingError("METADATA_UNCERTAIN") from exc
+             except RoutingError as exc:
+                 if exc.code == "PAUSED":
+-                    unavailable = None
++                    retry_key = None
+                     await asyncio.sleep(0.05)
+                     continue
+                 if exc.code == "UNAVAILABLE":
+@@ -285,23 +400,24 @@
+                             or seq != self._control_seq
+                         )
+                     if interrupted:
+-                        unavailable = None
++                        retry_key = None
+                         continue
+-                    # No lease was allocated. Allow health to recover without
+-                    # migrating a bound session. Bound continuous unavailability
+-                    # per control epoch; pause/resume starts a fresh budget.
+-                    now = time.monotonic()
+-                    if unavailable is None or unavailable[0] != seq:
+-                        unavailable = (seq, now + self.control_timeout)
+-                    elif now >= unavailable[1]:
+-                        await self.fail_pool(session)
+-                        raise RoutingError("CONTROL_TIMEOUT") from exc
+-                    await asyncio.sleep(0.25)
++                    # A shared scope budget survives probe rotation between tasks.
++                    retry_key = exc.retry_key or POOL_RETRY_KEY
++                    if self._record_route_probe(seq, claimed, retry_key=retry_key):
++                        if retry_key == POOL_RETRY_KEY:
++                            await self.fail_pool(session)
++                        raise RoutingError(
++                            "CONTROL_TIMEOUT", retry_key=retry_key
++                        ) from exc
+                     continue
++                if exc.code == "METADATA_UNCERTAIN":
++                    await self._cancel_uncertain_acquire(session, request)
++                    raise RoutingError("ACQUIRE_CANCELLED") from exc
+                 if exc.code not in ("SESSION_CLOSED", "STALE_RUN", "CLOSED"):
+                     await self.fail_pool(session)
+                 raise
+-            unavailable = None
++            self._record_route_probe(seq, claimed, backend_id=lease.backend_id)
+             with self._lock:
+                 # Registration and pause/close are mutually exclusive. Once
+                 # registered, the task owns terminal response + release, even

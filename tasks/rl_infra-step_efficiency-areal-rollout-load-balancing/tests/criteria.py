@@ -11,7 +11,7 @@ def checks():
     report = json.loads(Path(os.environ["RK_VERDICT"]).read_text())
     cpu = {name: result["passed"] for name, result in report["cases"].items()}
     gpu = report["gpu_checks"]
-    if len(cpu) != 11 or set(gpu) != {"dev", "held-out"}:
+    if len(cpu) != 16 or set(gpu) != {"dev", "held-out"}:
         raise ValueError("Incomplete routing verdict")
     results = {**cpu, **{f"gpu:{name}": ok for name, ok in gpu.items()}}
     if any(type(ok) is not bool for ok in results.values()):
