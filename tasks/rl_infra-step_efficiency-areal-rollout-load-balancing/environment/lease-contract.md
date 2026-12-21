@@ -43,6 +43,8 @@ After recovery, let all waiting calls proceed. Each still needs its own
 lease. Other healthy replicas must continue serving during an owner-only
 outage.
 
+After an owner timeout, a new call must be able to discover recovery.
+It may wait for a probe. Do not reject it solely on a previous timeout.
 On timeout report `CONTROL_TIMEOUT` with the affected `retry_key` on the
 RoutingError. Fail the pool only for a pool-wide timeout. A successful
 acquisition on the affected backend resets its budget, including a success

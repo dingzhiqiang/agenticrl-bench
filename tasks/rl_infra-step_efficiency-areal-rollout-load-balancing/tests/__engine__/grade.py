@@ -51,7 +51,11 @@ def check_case(tree, name):
         return {"passed": False, "detail": "Case exceeded the execution deadline"}
     failures = observations(result.stdout)
     if result.returncode == 0 and failures == {}:
-        return {"passed": True}
+        passed = {"passed": True}
+        metrics = json.loads(result.stdout).get("metrics", {})
+        if name in metrics:
+            passed["metrics"] = metrics[name]
+        return passed
     if result.returncode == 1 and failures and name in failures:
         return {"passed": False, "detail": failures[name]}
     return {

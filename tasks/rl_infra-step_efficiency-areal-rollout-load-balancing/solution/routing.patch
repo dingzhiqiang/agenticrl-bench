@@ -27,15 +27,18 @@
      @app.post("/routing/close_session", response_model=StatusResponse)
 --- a/areal/v2/inference_service/router/backend.py
 +++ b/areal/v2/inference_service/router/backend.py
-@@ -12,6 +12,7 @@
- from __future__ import annotations
-
+@@ -14,7 +14,10 @@
  import asyncio
-+import random
+ import time
  import uuid
++from collections import deque
  from dataclasses import dataclass, field
++from fractions import Fraction
++from statistics import median, median_low
  from typing import Literal
-@@ -21,11 +22,13 @@
+ from urllib.parse import urlsplit
+
+@@ -22,11 +25,13 @@
 
  PoolState = Literal["PAUSED", "READY", "FAILED", "CLOSED"]
  ReleaseOutcome = Literal["completed", "aborted", "failed", "not_sent"]
@@ -50,7 +53,152 @@
          super().__init__(message or code)
 
 
-@@ -113,7 +116,6 @@
+@@ -94,10 +99,144 @@
+
+
+ @dataclass
++class Timing:
++    durations: deque[float] = field(default_factory=lambda: deque(maxlen=24))
++    cycles: deque[tuple[float, float]] = field(default_factory=lambda: deque(maxlen=24))
++    idle_since: float | None = None
++    pending_gap: float | None = None
++    busy_since: float | None = None
++
++
++@dataclass
+ class Backend:
+     spec: BackendSpec
+     outstanding: int = 0
+     healthy: bool = True
++    active: dict[str, tuple[float, str | None]] = field(default_factory=dict)
++    idle: dict[str, float] = field(default_factory=dict)
++    timing: dict[str, Timing] = field(default_factory=dict)
++    durations: deque[float] = field(default_factory=lambda: deque(maxlen=64))
++    cycles: deque[tuple[float, float]] = field(default_factory=lambda: deque(maxlen=64))
++
++    last_sample: float | None = None
++
++    def begin(self, lid: str, sid: str | None, now: float) -> None:
++        self.active[lid] = (now, sid)
++        if sid is None:
++            return
++        self.idle.pop(sid, None)
++        stats = self.timing.setdefault(sid, Timing())
++        if stats.busy_since is None:
++            stats.busy_since = now
++        if stats.idle_since is not None:
++            stats.pending_gap = now - stats.idle_since
++            stats.idle_since = None
++
++    def finish(self, lid: str, now: float, completed: bool, last: bool) -> None:
++        start, sid = self.active.pop(lid)
++        if not last:
++            return
++        # A shorter sibling cannot start a tool wait while the session is busy.
++        stats = self.timing.get(sid) if sid is not None else None
++        if stats is not None and stats.busy_since is not None:
++            start = stats.busy_since
++            stats.busy_since = None
++        if completed:
++            if self.last_sample is not None and now - self.last_sample > 90:
++                self.durations.clear()
++                self.cycles.clear()
++            self.last_sample = now
++            self.durations.append(now - start)
++        if sid is None or sid not in self.timing:
++            return
++        stats = self.timing[sid]
++        if completed:
++            if stats.pending_gap is not None:
++                cycle = (stats.pending_gap, now - start)
++                stats.cycles.append(cycle)
++                self.cycles.append(cycle)
++            stats.durations.append(now - start)
++            stats.idle_since = now
++            self.idle[sid] = now
++        stats.pending_gap = None
++
++    @staticmethod
++    def _return_work(
++        samples: deque[tuple[float, float]], elapsed: float
++    ) -> float | None:
++        # Condition on the observed wait. Keep the service associated
++        # with each gap, including when tools have several latency modes.
++        possible = [(gap, duration) for gap, duration in samples if gap >= elapsed]
++        if not possible:
++            return None
++        gap = median_low([g for g, _ in possible])
++        duration = median([d for _, d in possible])
++        period = gap + duration
++        window = max(0.0, 5.0 - (gap - elapsed))
++        # Several fast interactions can fit in one observation window.
++        if period <= 0:
++            return 0.0
++        full, rest = divmod(window, period)
++        return full * duration + min(rest, duration)
++
++    @staticmethod
++    def _sequence(samples: deque[tuple[float, float]], elapsed: float) -> float | None:
++        # Compare recent cycles with previous repetitions, then extrapolate
++        # the sequence in order until the observation window closes.
++        series = list(samples)
++        for period in range(2, len(series) // 3 + 1):
++            pattern = series[-period:]
++            if any(
++                abs(gap - pattern[k % period][0]) > 0.08 * gap
++                for k, (gap, _) in enumerate(series[-3 * period :])
++            ):
++                continue
++            if pattern[0][0] < elapsed:
++                return None
++            t = -elapsed
++            work = 0.0
++            for k in range(32):
++                gap, duration = pattern[k % period]
++                t += gap
++                if t >= 5:
++                    return work
++                work += min(5 - t, duration)
++                t += duration
++            return work
++        return None
++
++    def pressure(self, now: float) -> float:
++        work = 0.0
++        for start, sid in self.active.values():
++            age = now - start
++            stats = self.timing.get(sid)
++            samples = stats.durations if stats and stats.durations else self.durations
++            if stats and stats.pending_gap is not None:
++                similar = [
++                    d
++                    for gap, d in stats.cycles
++                    if abs(gap - stats.pending_gap) <= 0.1 * gap and d > age
++                ]
++                if len(similar) >= 2:
++                    samples = similar
++            remaining = [d - age for d in samples if d > age]
++            # Unprecedented long requests remain at risk for the full horizon.
++            estimate = min(5.0, median(remaining)) if remaining else 5.0
++            work += estimate * (2 if age >= 120 else 1)
++        for sid, stop in list(self.idle.items()):
++            elapsed = now - stop
++            stats = self.timing[sid]
++            cycles = stats.cycles or self.cycles
++            estimate = self._sequence(stats.cycles, elapsed)
++            if estimate is None:
++                estimate = self._return_work(cycles, elapsed)
++            if estimate is not None:
++                work += estimate
++            elif elapsed >= 5.0:
++                del self.idle[sid]
++            else:
++                work += min(median(stats.durations), 5.0) * (1.0 - elapsed / 5.0)
++        return work / self.spec.capacity
+
+
+ @dataclass
+@@ -114,7 +253,6 @@
      control_seq: int = -1
      version: int = 0
      last_command: SetPoolState | None = None
@@ -58,7 +206,7 @@
      sessions: dict[str, str] = field(default_factory=dict)
      closed_sessions: set[str] = field(default_factory=set)
      session_outstanding: dict[str, int] = field(default_factory=dict)
-@@ -182,11 +184,28 @@
+@@ -184,11 +322,31 @@
                  raise RoutingError("SESSION_CLOSED")
              if pool.state != "READY":
                  raise RoutingError(pool.state)
@@ -81,18 +229,29 @@
 +                candidates = [b for b in pool.backends.values() if b.healthy]
 +                if not candidates:
 +                    raise RoutingError("UNAVAILABLE", retry_key=POOL_RETRY_KEY)
-+                minimum = min(b.outstanding / b.spec.capacity for b in candidates)
-+                backend = random.choice(
-+                    [
-+                        b
-+                        for b in candidates
-+                        if b.outstanding / b.spec.capacity == minimum
-+                    ]
++                loads = [Fraction(b.outstanding, b.spec.capacity) for b in candidates]
++                low = min(loads)
++                tied = [
++                    b for b, load in zip(candidates, loads, strict=True) if load == low
++                ]
++                now = self._clock()
++                backend = (
++                    tied[0]
++                    if len(tied) == 1
++                    else min(tied, key=lambda b: b.pressure(now))
 +                )
              response = LeaseResponse(
                  lease_id=uuid.uuid4().hex,
                  backend_id=backend.spec.backend_id,
-@@ -207,24 +226,48 @@
+@@ -199,6 +357,7 @@
+             pool.requests[request.request_id] = lease
+             pool.leases[response.lease_id] = lease
+             backend.outstanding += 1
++            backend.begin(response.lease_id, request.session_id, self._clock())
+             if request.session_id is not None:
+                 pool.sessions[request.session_id] = response.backend_id
+                 pool.session_outstanding[request.session_id] = (
+@@ -209,24 +368,60 @@
      async def release(self, request: Release) -> None:
          async with self._lock:
              pool = self._pool(request.pool_id, request.run_id)
@@ -101,7 +260,18 @@
 -                # Release is idempotent even after its reply is lost. Unknown
 -                # IDs are harmless within the validated pool/run: only an
 -                # active lease can decrement a backend's outstanding count.
--                return
++            # Only an active lease can decrement a backend's outstanding count.
++            if lease := pool.leases.get(request.lease_id):
++                self._release_lease(
++                    pool, lease, completed=request.outcome == "completed"
++                )
++
++    async def cancel_acquire(self, request: Acquire) -> None:
++        """Fence a request whose sender did not start backend generation."""
++        async with self._lock:
++            pool = self._pool(request.pool_id, request.run_id)
++            if pool.state == "CLOSED":
+                 return
 -            del pool.requests[lease.request.request_id]
 -            pool.backends[lease.response.backend_id].outstanding -= 1
 -            session_id = lease.request.session_id
@@ -114,16 +284,6 @@
 -            if session_id is not None:
 -                pool.session_outstanding[session_id] -= 1
 -            self._remove_closed_binding(pool, session_id)
-+            # Only an active lease can decrement a backend's outstanding count.
-+            if lease := pool.leases.get(request.lease_id):
-+                self._release_lease(pool, lease)
-+
-+    async def cancel_acquire(self, request: Acquire) -> None:
-+        """Fence a request whose sender did not start backend generation."""
-+        async with self._lock:
-+            pool = self._pool(request.pool_id, request.run_id)
-+            if pool.state == "CLOSED":
-+                return
 +            lease = pool.requests.get(request.request_id)
 +            if lease is not None:
 +                if lease.request != request:
@@ -137,7 +297,9 @@
 +            # Record retirement even if the original acquire has not arrived.
 +            self._finish_request(pool, request)
 +
-+    def _release_lease(self, pool: Pool, lease: Lease) -> None:
++    def _release_lease(
++        self, pool: Pool, lease: Lease, *, completed: bool = False
++    ) -> None:
 +        del pool.leases[lease.response.lease_id]
 +        del pool.requests[lease.request.request_id]
 +        pool.backends[lease.response.backend_id].outstanding -= 1
@@ -145,6 +307,14 @@
 +        session_id = lease.request.session_id
 +        if session_id is not None:
 +            pool.session_outstanding[session_id] -= 1
++        pool.backends[lease.response.backend_id].finish(
++            lease.response.lease_id,
++            self._clock(),
++            completed
++            and pool.state == "READY"
++            and session_id not in pool.closed_sessions,
++            not pool.session_outstanding.get(session_id, 0),
++        )
 +        self._remove_closed_binding(pool, session_id)
 +
 +    @staticmethod
@@ -159,6 +329,39 @@
 
      @staticmethod
      def _remove_closed_binding(pool: Pool, session_id: str | None) -> None:
+@@ -241,6 +436,10 @@
+             pool = self._pool(request.pool_id, request.run_id)
+             if pool.state == "CLOSED":
+                 return
++            if request.session_id in pool.sessions:
++                owner = pool.backends[pool.sessions[request.session_id]]
++                owner.idle.pop(request.session_id, None)
++                owner.timing.pop(request.session_id, None)
+             pool.closed_sessions.add(request.session_id)
+             # The session tombstone now rejects retries of finished requests.
+             # Keep active leases so a lost acquire reply can still be retried
+@@ -281,6 +480,7 @@
+                 # teardown, never a lease TTL or a hot takeover mechanism.
+                 for backend in pool.backends.values():
+                     backend.outstanding = 0
++                    backend.active.clear()
+             if request.state == "CLOSED":
+                 # Keep the pool registration/control fence so delayed register
+                 # cannot resurrect this run, but discard all execution history.
+@@ -291,6 +491,13 @@
+                 pool.sessions.clear()
+                 pool.closed_sessions.clear()
+                 pool.session_outstanding.clear()
++            if request.state != "READY":
++                for backend in pool.backends.values():
++                    backend.idle.clear()
++                    backend.timing.clear()
++                    backend.durations.clear()
++                    backend.cycles.clear()
++                    backend.last_sample = None
+             pool.state = request.state
+             pool.version = request.weight_version
+             pool.control_seq = request.control_seq
 --- a/areal/v2/inference_service/router/client.py
 +++ b/areal/v2/inference_service/router/client.py
 @@ -5,6 +5,7 @@

@@ -59,6 +59,7 @@ def install_probe(trainer, output, tokenizer):
             engine_name=rollout._engine_name(rank),
             method="submit",
             workflow="weight_probe.WeightProbeWorkflow",
+            workflow_kwargs={},
             task_id=-(os.getpid() + 1),
             group_size=1,
             data={
