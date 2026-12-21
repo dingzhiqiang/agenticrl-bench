@@ -119,6 +119,12 @@ class Auditor:
         self.output = output
 
     async def __call__(self, scope, receive, send):
+        if self.relay and scope["type"] == "lifespan":
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                await self.relay.close()
+            return
         path = scope.get("path", "")
         if (
             scope["type"] != "http"
@@ -190,14 +196,9 @@ def run_router(port, output):
     app = create_app(RouterConfig(admin_api_key=os.environ["PILOT_ROUTER_KEY"]))
     relay = None
     if os.getenv("BENCH_PROBE_SESSION"):
-        from starlette.requests import Request
         from weight_probe import ProbeRelay
 
-        relay = ProbeRelay(output.parent, port)
-
-        @app.post("/bench/{lease_id}/generate")
-        async def relay_probe(lease_id: str, request: Request):
-            return await relay.generate(lease_id, request)
+        relay = ProbeRelay(output.parent)
 
     uvicorn.run(
         Auditor(app, output, relay), host="127.0.0.1", port=port, log_level="warning"
