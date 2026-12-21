@@ -347,6 +347,8 @@ async def owner_outage_isolation(_):
             "Healthy replica stopped serving",
         )
         # A success by another caller on the same owner clears its expired budget.
+        # Permit one full probe interval after the final failed attempt.
+        await asyncio.sleep(1.05)
         await pool.update_health(**identity, backend_id="0", healthy=True)
         expect(
             await client.execute(http, first, outage.generate) == ("0", 7),
