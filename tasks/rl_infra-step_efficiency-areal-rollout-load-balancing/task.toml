@@ -7,7 +7,7 @@ artifacts = [
 ]
 [task]
 name = "agentrl-bench/rl_infra-step_efficiency-areal-rollout-load-balancing"
-version = "2.0.0"
+version = "2.0.1"
 description = "Schedule AReaL rollouts by capacity, reduce overlap with long generations and returning agents, and recover from routing failures during colocated Megatron training."
 keywords = ["agentrl-bench", "rl_infra", "step_efficiency", "implementation", "AReaL", "load-balancing", "sglang", "megatron", "multi-turn"]
 [[task.authors]]

@@ -161,6 +161,7 @@ async def sender(intercept, *, control_timeout=3, metadata_timeout=0.4):
 
 async def lost_reply(mode, confirmation, expected):
     attempts, cancellations, generated = [], [], []
+    cancel_attempts = []
     transports = set()
 
     async def intercept(req, body, forward):
@@ -186,7 +187,13 @@ async def lost_reply(mode, confirmation, expected):
                 return result
             return web.json_response({"backend_id": "incomplete"})
         if req.path == CANCEL:
-            cancellations.append((body, req.transport))
+            cancel_attempts.append(body)
+            # Exercise an actual broken connection. Reusing it before
+            # switching transports is valid within the same deadline.
+            if req.transport in transports:
+                req.transport.abort()
+                return web.json_response({}, status=502)
+            cancellations.append(body)
             if confirmation == "stale":
                 return web.json_response({"detail": {"code": "STALE_RUN"}}, status=409)
             if confirmation == "pending":
@@ -203,20 +210,22 @@ async def lost_reply(mode, confirmation, expected):
         await reserve_on(pool, identity, "1", "0", 2)
         await routing_error(client.execute(http, uuid4().hex, generate), expected)
         expect(
-            not generated and 1 <= len(attempts) <= 3 and 1 <= len(cancellations) <= 3,
+            not generated
+            and 1 <= len(attempts) <= 3
+            and 1 <= len(cancel_attempts) <= 3
+            and cancellations,
             "Uncertain acquisition must be reconciled before generation",
         )
         expect(
             all(a == attempts[0] for a in attempts), "Changed request identity on retry"
         )
-        for body, transport in cancellations:
+        for body in cancel_attempts:
             expect(
-                transport not in transports
-                and all(
+                all(
                     body.get(k) == attempts[0][k]
                     for k in ("pool_id", "run_id", "session_id", "request_id")
                 ),
-                "Cancellation used another identity or the failed connection",
+                "Cancellation changed request identity",
             )
         state = await pool.snapshot(**identity)
         expect(state["backends"]["1"]["outstanding"] == 2, "Unrelated leases released")
