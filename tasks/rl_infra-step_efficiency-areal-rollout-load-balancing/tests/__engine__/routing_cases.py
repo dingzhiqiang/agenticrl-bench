@@ -19,6 +19,7 @@ from admission import (
     owner_outage_isolation,
     shared_pool_probes,
 )
+from placement import PLACEMENT_CASES
 from replay import (
     acquire_new,
     all_release_attempts_fail,
@@ -337,23 +338,44 @@ async def recover_lost_acquire_reply(_):
         )
 
 
+async def capacity_under_concurrency(classifier):
+    await equal_capacity_balancing(classifier)
+    await weighted_replica_selection(classifier)
+    await concurrent_weighted_admission(classifier)
+
+
+async def binding_lifecycle(classifier):
+    await session_affinity(classifier)
+    await close_during_acquire_retry(classifier)
+    await weight_update_routing(classifier)
+
+
+async def generation_outcomes(classifier):
+    await release_rejected_generation(classifier)
+    await fence_ambiguous_generation(classifier)
+
+
+async def metadata_retries(classifier):
+    await recover_lost_acquire_reply(classifier)
+    await recover_lost_release(classifier)
+    await fence_unconfirmed_release(classifier)
+
+
+async def cancel_without_reply(classifier):
+    await retire_late_acquire(classifier)
+    await reconcile_missing_lease(classifier)
+
+
 CASES = (
-    equal_capacity_balancing,
-    recover_lost_release,
-    release_rejected_generation,
-    weighted_replica_selection,
-    concurrent_weighted_admission,
-    session_affinity,
-    weight_update_routing,
-    fence_ambiguous_generation,
-    fence_unconfirmed_release,
-    close_during_acquire_retry,
-    recover_lost_acquire_reply,
-    retire_late_acquire,
-    reconcile_missing_lease,
+    capacity_under_concurrency,
+    binding_lifecycle,
+    generation_outcomes,
+    metadata_retries,
+    cancel_without_reply,
     unconfirmed_cancellation,
     owner_outage_isolation,
     shared_pool_probes,
+    *PLACEMENT_CASES,
 )
 
 
@@ -364,12 +386,12 @@ if __name__ == "__main__":
     parser.add_argument("submission", type=Path)
     args = parser.parse_args()
     with redirect_stdout(sys.stderr):
-        failures = asyncio.run(
+        failures, metrics = asyncio.run(
             run(
                 args.submission.resolve(),
                 [by_name[args.case]],
                 timeout=15,
             )
         )
-    print(json.dumps({"failures": failures}))
+    print(json.dumps({"failures": failures, "metrics": metrics}))
     sys.exit(int(bool(failures)))

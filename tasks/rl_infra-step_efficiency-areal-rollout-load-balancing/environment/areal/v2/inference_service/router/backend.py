@@ -12,6 +12,7 @@ IDs and never reuse them across sessions, as RouteClient does with UUIDs.
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Literal
@@ -129,6 +130,7 @@ class Pool:
 
 class BackendRegistry:
     def __init__(self):
+        self._clock = time.monotonic
         self._lock = asyncio.Lock()
         self._pools: dict[str, Pool] = {}
 

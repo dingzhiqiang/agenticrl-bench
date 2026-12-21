@@ -674,10 +674,12 @@ async def run(tree, cases, *, timeout):
     package.__path__ = [str(tree / "areal")]
     if spec.origin:
         spec.loader.exec_module(package)
-    failures = {}
+    failures, metrics = {}, {}
     for case in cases:
         try:
-            await asyncio.wait_for(case(import_classifier), timeout=timeout)
+            report = await asyncio.wait_for(case(import_classifier), timeout=timeout)
+            if report is not None:
+                metrics[case.__name__] = report
         except Regression as error:
             failures[case.__name__] = str(error)
-    return failures
+    return failures, metrics

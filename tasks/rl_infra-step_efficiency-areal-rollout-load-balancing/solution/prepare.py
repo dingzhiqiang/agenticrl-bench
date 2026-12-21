@@ -74,7 +74,13 @@ def use_starter_policy(root):
             pool.round_robin_index += 1
 """,
     )
-    replace_once(root, BACKEND, "import random\n", "")
+    replace_once(root, BACKEND, "import random\n", "import time\n")
+    replace_once(
+        root,
+        BACKEND,
+        "        self._lock = asyncio.Lock()\n",
+        "        self._clock = time.monotonic\n        self._lock = asyncio.Lock()\n",
+    )
     replace_once(
         root,
         BACKEND,

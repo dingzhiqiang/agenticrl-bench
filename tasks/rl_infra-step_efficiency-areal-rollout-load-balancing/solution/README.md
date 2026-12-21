@@ -1,6 +1,6 @@
 # AReaL rollout load balancing
 
-[Participant instructions](../instruction.md) · [Sixteen CPU cases](../tests/__engine__/routing_cases.py) · [Calibration](CALIBRATION.md)
+[Participant instructions](../instruction.md) · [Correctness checks](../tests/__engine__/routing_cases.py) · [Placement profiles](../tests/__engine__/placement.py) · [Calibration](CALIBRATION.md)
 
 ## Run with Harbor
 
@@ -21,7 +21,11 @@ their own virtual environment. The participant receives the round-robin starter
 in `/app/submission`, a read-only GPU runner and a round-robin comparison
 runtime. The oracle applies the reference patch and runs the public recipe.
 Harbor transfers the submitted source and public receipt to the verifier.
-The verifier runs the sixteen CPU cases first. For a CPU pass it checks that the
+The verifier runs eight correctness checks and eight synthetic traffic profiles.
+Each profile scores online decisions at equal normalized load against the next
+five seconds of background work. All profiles include basic and mixed traffic.
+Five also test decisions that depend on event order. Each profile must pass
+every applicable regime. After all 16 pass, the verifier checks that the
 receipt matches those sources, then runs both the public and held-out GPU loads.
 Each GPU run includes replay and two Megatron/AWEX training updates.
 
@@ -56,7 +60,9 @@ bash tests/test.sh
 
 For a CPU-only comparison, run the following command before and after
 applying the patch. The starter should pass 0/16 and the reference 16/16.
-This diagnostic does not issue a Harbor reward.
+The JSON report includes each profile’s selected, uniform and hindsight costs
+and the fraction of avoidable overlap saved. This diagnostic does not issue
+a Harbor reward.
 
 ```bash
 "$BENCH_CPU_PYTHON" tests/__engine__/grade.py --cpu-only "$BENCH_SUBMISSION"
