@@ -1,0 +1,6 @@
+aiohttp==3.11.18
+colorlog==6.9.0
+fastapi==0.115.12
+httpx==0.28.1
+pydantic==2.10.6
+requests==2.32.5
