@@ -92,8 +92,11 @@ def main():
     repo, root = args.areal_repo.resolve(), args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     materialize(repo, root)
-    if not args.reference:
-        use_starter_policy(root)
+    use_starter_policy(root)
+    if args.reference:
+        subprocess.run(
+            ["git", "apply", str(HERE / "solution/routing.patch")], cwd=root, check=True
+        )
     adapter = root / SGLANG
     classifier = method(adapter.read_text(), "SGLangBackend", "is_generation_rejection")
     adapter.write_text(

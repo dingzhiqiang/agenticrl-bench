@@ -12,6 +12,13 @@ from uuid import uuid4
 
 import aiohttp
 
+from admission import (
+    retire_late_acquire,
+    reconcile_missing_lease,
+    unconfirmed_cancellation,
+    owner_outage_isolation,
+    shared_pool_probes,
+)
 from replay import (
     acquire_new,
     all_release_attempts_fail,
@@ -342,6 +349,11 @@ CASES = (
     fence_unconfirmed_release,
     close_during_acquire_retry,
     recover_lost_acquire_reply,
+    retire_late_acquire,
+    reconcile_missing_lease,
+    unconfirmed_cancellation,
+    owner_outage_isolation,
+    shared_pool_probes,
 )
 
 

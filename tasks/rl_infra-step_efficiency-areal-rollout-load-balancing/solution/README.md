@@ -1,6 +1,6 @@
 # AReaL rollout load balancing
 
-[Participant instructions](../instruction.md) · [Eleven CPU cases](../tests/__engine__/routing_cases.py) · [Calibration](CALIBRATION.md)
+[Participant instructions](../instruction.md) · [Sixteen CPU cases](../tests/__engine__/routing_cases.py) · [Calibration](CALIBRATION.md)
 
 ## Run with Harbor
 
@@ -21,30 +21,28 @@ their own virtual environment. The participant receives the round-robin starter
 in `/app/submission`, a read-only GPU runner and a round-robin comparison
 runtime. The oracle applies the reference patch and runs the public recipe.
 Harbor transfers the submitted source and public receipt to the verifier.
-The verifier runs the eleven CPU cases first. For a CPU pass it checks that the
+The verifier runs the sixteen CPU cases first. For a CPU pass it checks that the
 receipt matches those sources, then runs both the public and held-out GPU loads.
 Each GPU run includes replay and two Megatron/AWEX training updates.
 
 RewardKit writes `reward` (all checks pass) and `score` (fraction passed across
-11 CPU checks and two verifier GPU workloads) to `/logs/verifier/reward.json`.
+16 CPU checks and two verifier GPU workloads) to `/logs/verifier/reward.json`.
 See `cases.json` for the CPU breakdown and GPU status. Unrun GPU checks count as zero.
-A verifier runtime failure before standalone
-SGLang warm-up completes is recorded as an invalid trial. Performance is
-reported in each completed replay's `paired-replay.json`.
+A verifier runtime failure before standalone SGLang warm-up completes is
+recorded as an invalid trial. Each completed replay reports performance in `paired-replay.json`.
 
 ## Run on an existing machine
 
 Use two dedicated GPUs and the compatible SGLang/Megatron GPU environment.
 The public launcher and verifier can also use explicit local paths.
 Install `harbor-rewardkit==0.2.3` in a separate tool environment and put `rewardkit` on PATH.
-From the
-task root, set `WORK` to a fresh working directory, `BENCH_MODEL` to the
+From the task root, set `WORK` to a fresh working directory, `BENCH_MODEL` to the
 local Qwen3-0.6B model, and `BENCH_DATA` to the directory containing
-`train-00000-of-00001.parquet`. Select the GPU and CPU Python interpreters.
+`train-00000-of-00001.parquet`. Use Python 3.12 for the CPU tests and the pinned GPU interpreter for training.
 
 ```bash
 mkdir -p "$WORK/submission"
-cp -r environment/areal environment/smoke.py "$WORK/submission/"
+cp -r environment/areal environment/smoke.py environment/lease-contract.md "$WORK/submission/"
 export BENCH_SUBMISSION="$WORK/submission" BENCH_DEV_DIR="$WORK/dev"
 export BENCH_REPO="$PWD/environment/runtime.tar.gz" BENCH_RUNNER="$PWD/environment/bench"
 export BENCH_DEV_RECEIPT="$WORK/dev/gpu-result.json" BENCH_LOG_DIR="$WORK/verifier"
@@ -56,9 +54,13 @@ bash environment/dev_2gpu.sh
 bash tests/test.sh
 ```
 
-For a CPU-only comparison, use `"$BENCH_CPU_PYTHON" tests/__engine__/grade.py --cpu-only
-"$BENCH_SUBMISSION"` before and after applying the patch. The starter should
-pass 0/11 and the reference 11/11. This diagnostic does not issue a Harbor reward.
+For a CPU-only comparison, run the following command before and after
+applying the patch. The starter should pass 0/16 and the reference 16/16.
+This diagnostic does not issue a Harbor reward.
+
+```bash
+"$BENCH_CPU_PYTHON" tests/__engine__/grade.py --cpu-only "$BENCH_SUBMISSION"
+```
 
 ## Updating the task
 
