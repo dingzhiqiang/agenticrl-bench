@@ -160,7 +160,7 @@ On skewed traffic the difference between the two GPUs' average NVML GPM
 `SM_UTIL` readings decreased from 2.25 to 1.60 percentage points.
 The grader reports these measurements without imposing a fixed speedup threshold.
 
-## Two-GPU validation
+## Two-GPU validation before the address fix
 
 The public replay used Qwen3-0.6B BF16 with two SGLang replicas and 16
 two-turn sessions per short wave. Each profile used two paired runs.
@@ -191,3 +191,31 @@ from the shared Router shutdown fence after training completed.
 
 The public run is a diagnostic. The two independent H100 verifier workloads
 remain unverified. No full-task or leaderboard result is claimed.
+
+### Checking the public workload with strict backend address validation
+
+The original probe added a path to the backend address to identify the
+lease. The 1.6 Astra submission reused the registration validator, which
+accepts HTTP(S) origins only. It rejected the probe address and the
+training driver timed out. We replaced the path with one loopback port
+per lease and checked that retrying the same lease reuses its port.
+The submission, CPU grader and training assertions stayed unchanged.
+
+We repeated the public workload for both submissions using separate GPU
+pairs on the same host. Each row compares two paired runs against round
+robin with affinity on the same devices. The two submissions ran on
+different devices, so compare each with its own baseline.
+
+| Submission | Traffic | Short P95, baseline → submission | Short tokens/s | SM utilization gap |
+| --- | --- | ---: | ---: | ---: |
+| Reference | Skewed | 9.20 → 8.59 s | 167.7 → 179.0 | 2.09 → 1.60 pp |
+| Reference | Uniform | 4.38 → 4.34 s | 350.8 → 353.8 | 0.09 → 0.09 pp |
+| Astra | Skewed | 9.20 → 8.83 s | 167.3 → 176.1 | 1.92 → 1.58 pp |
+| Astra | Uniform | 4.23 → 4.23 s | 364.5 → 363.3 | 0.09 → 0.05 pp |
+
+Both unchanged submissions passed the two mirrored placements and all 14
+training checks in the corrected public runner. Both applied two updates
+on each reader and generated exactly once on version 1 for the delayed
+request. The saved receipts matched the sources used in CPU grading.
+We ran Astra's public workload separately for diagnosis. Its failed CPU
+profile still prevents entry to GPU grading, so its reward is unchanged.

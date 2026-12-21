@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import aiohttp
+from aiohttp import web
 
 from areal.api.io_struct import ModelRequest
 from areal.api.workflow_api import RolloutWorkflow
@@ -85,29 +86,51 @@ def install_probe(trainer, output, tokenizer):
 class ProbeRelay:
     """Relay the probe's generation to the actual address selected by the Router."""
 
-    def __init__(self, output, port):
+    def __init__(self, output):
         self.output = output
-        self.port = port
         self.session = os.environ["BENCH_PROBE_SESSION"]
-        self.leases = {}
+        self.listeners = {}
+        self.lock = asyncio.Lock()
+
+    async def close(self):
+        for runner, _ in self.listeners.values():
+            await runner.cleanup()
+        self.listeners.clear()
+
+    async def origin(self, lease):
+        # BackendSpec only accepts HTTP(S) origins. Separate loopback ports
+        # distinguish a late send on the old lease from a send on the new one.
+        lease_id = lease["lease_id"]
+        async with self.lock:
+            if lease_id not in self.listeners:
+
+                async def generate(request):
+                    return await self.generate(lease, request)
+
+                app = web.Application()
+                app.router.add_post("/generate", generate)
+                runner = web.AppRunner(app)
+                await runner.setup()
+                try:
+                    await web.TCPSite(runner, "127.0.0.1", 0).start()
+                    port = runner.addresses[0][1]
+                except BaseException:
+                    await runner.cleanup()
+                    raise
+                self.listeners[lease_id] = (runner, f"http://127.0.0.1:{port}")
+            return self.listeners[lease_id][1]
 
     async def lease(self, req, response):
         if req.get("session_id") != self.session:
             return response
-        lease_id = response["lease_id"]
-        version = response["weight_version"]
-        self.leases[lease_id] = response.copy()
-        if version == 0:
+        origin = await self.origin(response)
+        if response["weight_version"] == 0:
             (self.output / "probe-held").touch()
             await asyncio.to_thread(wait_for_file, self.output / "sender-paused")
-        return dict(
-            response, backend_addr=f"http://127.0.0.1:{self.port}/bench/{lease_id}"
-        )
+        return dict(response, backend_addr=origin)
 
-    async def generate(self, lease_id, request):
-        from starlette.responses import Response
-
-        lease = self.leases[lease_id]
+    async def generate(self, lease, request):
+        lease_id = lease["lease_id"]
         entry = dict(
             lease=lease_id, version=lease["weight_version"], backend=lease["backend_id"]
         )
@@ -119,8 +142,8 @@ class ProbeRelay:
                 lease["backend_addr"].rstrip("/") + "/generate",
                 json=await request.json(),
             ) as reply:
-                return Response(
-                    await reply.read(),
-                    status_code=reply.status,
-                    media_type="application/json",
+                return web.Response(
+                    body=await reply.read(),
+                    status=reply.status,
+                    content_type="application/json",
                 )
