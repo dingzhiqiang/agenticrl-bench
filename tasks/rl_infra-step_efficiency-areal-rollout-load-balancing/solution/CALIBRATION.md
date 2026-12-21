@@ -1,11 +1,12 @@
-# AReaL rollout load balancing · 1.9
+# AReaL rollout load balancing · 1.9.1
 
 [Task](../instruction.md) · [API contract](../environment/lease-contract.md) · [Runner](README.md)
 
-## Independent attempts
+## Rescoring the three independent attempts
 
 We froze the starter, task, API contract, reference and verifier before
-starting three GPT-6.3 Astra max sessions. Each received its own copy of
+starting three GPT-6.3 Astra max sessions for 1.9.0. This report uses
+the corrected 1.9.1 CPU verifier described below. Each received its own copy of
 the same files, CPU tools and no prior attempts, reference or hidden
 checks. Participants could write their own tests. The evaluator ran the
 two-GPU recipe on the submitted code after each session ended. No
@@ -14,9 +15,9 @@ participant received feedback or changed their submission after grading.
 | Attempt | Routing / 11 | Integration / 2 | Placement / 3 | CPU / 16 | Missed CPU cases | Verifier GPU / 2 | Score | Reward |
 | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |
 | Reference | 11 | 2 | 3 | 16 | None | 2 | 1.0000 | 1 |
-| A | 10 | 1 | 0 | 11 | 2, 12, 14, 15, 16 | 0 | 0.6111 | 0 |
-| B | 9 | 1 | 2 | 12 | 2, 4, 12, 15 | 0 | 0.6667 | 0 |
-| C | 10 | 1 | 2 | 13 | 8, 12, 15 | 0 | 0.7222 | 0 |
+| A | 11 | 2 | 0 | 13 | 14, 15, 16 | 0 | 0.7222 | 0 |
+| B | 10 | 2 | 2 | 14 | 4, 15 | 0 | 0.7778 | 0 |
+| C | 11 | 2 | 2 | 15 | 15 | 0 | 0.8333 | 0 |
 
 RewardKit 0.2.3 reports the CPU fraction as `partial`. The diagnostic
 `score` counts passes out of 18. Binary `reward` requires all 16 CPU
@@ -24,18 +25,55 @@ checks, a successful matching public receipt and independent verifier
 runs of both GPU workloads. Unrun verifier checks count as zero.
 A separate GPU diagnostic cannot override a CPU failure.
 
-The starter passed 0/16. All three attempts passed SDK delivery. The
-frozen grader rejected all three for cleaning up additional shards
-belonging to failed episodes. It also omitted the outage scope in a
-simulated Router reply in case 2 and required an immediate retry within
-a shared one-second probe interval in case 8. These results describe
-the frozen run. Treat the affected cases as potential grading errors.
-The scores overstate the task's difficulty.
+The starter passed 0/16. Both new incident tests caught the historical
+bugs. The three fresh attempts passed both. Each missed case 15. The
+strongest attempt passed 15/16, above the expected range of 8–12.
+No attempt earned full credit. These three trials do not estimate pass@8.
 
-All three attempts missed case 15. In the first-tool-wait scenario with
-mixed traffic, their decisions saved 4.43% of the avoidable overlap.
-The minimum is 60% in every regime. See the test correction and separate
-rescore in version 1.9.1 before interpreting the results.
+| Attempt | What failed on the same unmodified sources |
+| --- | --- |
+| A | Long decodes under mixed traffic, the first tool wait and ordered arrivals on different-speed replicas. |
+| B | Recovery after one lost grant, first tool waits under mixed traffic and overlapping turns. |
+| C | First tool waits under basic and mixed traffic. |
+
+In the mixed first-wait regime a new session has no prior tool round
+trip. Previous sessions on the same replica give evidence about when a
+tool call will return. All three attempts saved only 4.43% of avoidable
+overlap in this regime. The threshold is 60% in every regime.
+
+For B we also dropped exactly one successful grant using the submitted
+FastAPI Router and its cancellation endpoint. B safely cancelled and
+generated zero times. A, C and the reference each recovered the lease
+and generated once. All four ended with zero outstanding leases. Case 4
+requires progress when the initial reply alone is lost. The public
+contract could state this progress requirement more explicitly.
+
+## Grader corrections and original scores
+
+The original 1.9.0 run was frozen before the three sessions started.
+We corrected three CPU tests after examining the failures. The table
+above reports a rescore of those exact submissions. There were no
+additional attempts, changes to the public prompt or GPU workload,
+or changes to the score formula or placement thresholds. The original
+CPU results are below. Binary reward was zero for A, B and C in both
+runs. The initial and repeated CPU runs and the run with a public
+receipt agreed for each attempt in each version.
+
+| Attempt | Frozen CPU / 16 | Frozen score | Frozen misses | Cases restored |
+| --- | ---: | ---: | --- | --- |
+| Reference | 16 | 1.0000 | None | None |
+| A | 11 | 0.6111 | 2, 12, 14, 15, 16 | 2, 12 |
+| B | 12 | 0.6667 | 2, 4, 12, 15 | 2, 12 |
+| C | 13 | 0.7222 | 8, 12, 15 | 8, 12 |
+
+- Case 2 now includes the required `retry_key` on a simulated outage.
+  A and B both recovered when the simulated response matched the contract.
+- Case 8 allows the previous probe interval to expire before testing
+  recovery. C had been observing the one-probe-per-second limit.
+- Case 12 requires cleanup of all locally rejected shards. It allows
+  additional cleanup of failed tasks and forbids clearing successful or
+  unknown data or clearing any shard twice. Three negative controls
+  covering a leak, double cleanup and unrelated cleanup all failed.
 
 ## Reproducing the two integration failures
 
@@ -49,7 +87,7 @@ in the CPU tests.
 - **Workflow isolation.** Execute concurrent successful and failed tasks
   through the executor, both before rollout returns and after remote data
   already exists. Verify the task result, trainer-visible failure, accepted
-  and rejected counts and the exact set of shard IDs passed to cleanup.
+  and rejected counts and the shard IDs passed to cleanup.
   The executor immediately before [AReaL #2073](https://github.com/areal-project/AReaL/pull/2073)
   treated a cancelled admission as a workflow contract failure. With the
   change from `8a19f7d39`, only confirmed local failures lost their own
@@ -114,10 +152,10 @@ the new health sweep. These are retrospective comparisons.
 | --- | --- | ---: | ---: | ---: | ---: |
 | Reference, public | Skew | 9.00 → 8.54 | 170.7 → 180.1 | 1.92 → 1.62 | 14/14 |
 | Reference, public | Uniform | 4.17 → 4.15 | 368.7 → 370.6 | 0.03 → 0.00 | 14/14 |
-| Reference, public rerun | Skew | 9.17 → 8.60 | 167.8 → 179.3 | 1.90 → 1.62 | 14/14 |
-| Reference, public rerun | Uniform | 4.21 → 4.22 | 365.3 → 363.8 | 0.03 → 0.08 | 14/14 |
-| Reference, held-out | Skew | 8.81 → 8.20 | 142.2 → 152.4 | 2.19 → 1.80 | 14/14 |
-| Reference, held-out | Uniform | 3.74 → 3.74 | 334.0 → 334.0 | 0.30 → 0.29 | 14/14 |
+| Reference, public rerun | Skew | 9.37 → 9.04 | 165.4 → 174.2 | 1.86 → 1.57 | 14/14 |
+| Reference, public rerun | Uniform | 4.31 → 4.21 | 359.7 → 365.3 | 0.05 → 0.05 | 14/14 |
+| Reference, held-out | Skew | 8.40 → 7.89 | 149.9 → 159.7 | 2.33 → 2.02 | 14/14 |
+| Reference, held-out | Uniform | 3.54 → 3.57 | 352.8 → 350.4 | 0.42 → 0.42 | 14/14 |
 | A, public | Skew | 9.08 → 8.59 | 169.7 → 179.8 | 1.95 → 1.57 | 14/14 |
 | A, public | Uniform | 4.22 → 4.20 | 365.4 → 365.9 | 0.02 → 0.03 | 14/14 |
 | A, held-out diagnostic | Skew | 8.78 → 7.65 | 142.9 → 163.4 | 2.19 → 1.50 | 14/14 |
@@ -146,6 +184,10 @@ The short-session P95 under skew fell 5.3–7.0% on public traffic and
 the changes were smaller. These are single paired measurements. No
 minimum GPU speedup or SM difference is required. The quantitative
 placement gate uses the 21 CPU regimes described above.
+
+The two versions use the same public receipts and submission-specific
+diagnostics. The reference passed two fresh verifier jobs in each
+version. The reference rerun and held-out rows above are from 1.9.1.
 
 The local environment reported NVIDIA L20D with compute capability 10.3,
 PyTorch 2.13.0+cu130 and SGLang 0.5.20. Its compatibility changes affect

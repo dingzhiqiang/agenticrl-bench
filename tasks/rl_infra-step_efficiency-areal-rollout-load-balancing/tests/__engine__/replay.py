@@ -418,7 +418,10 @@ async def loopback_router(
             if before_acquire_reply is not None:
                 await before_acquire_reply(error)
             status = 503 if error.code in ("PAUSED", "UNAVAILABLE", "FAILED") else 409
-            return web.json_response({"detail": {"code": error.code}}, status=status)
+            detail = {"code": error.code}
+            if error.code == "UNAVAILABLE":
+                detail["retry_key"] = error.retry_key
+            return web.json_response({"detail": detail}, status=status)
         if before_acquire_reply is not None:
             await before_acquire_reply(lease)
         if drop_first_acquire_reply:

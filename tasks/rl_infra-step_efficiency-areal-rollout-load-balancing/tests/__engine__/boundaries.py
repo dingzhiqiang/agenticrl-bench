@@ -41,9 +41,12 @@ async def workflow_isolation(_):
         (None, None, "good"),
     ]
     expected_clear = []
+    allowed_clear = set()
 
     async def episode(i, code, key, kind, *, partial):
         traj = {uuid4().hex: [uuid4().hex] for _ in range(2)}
+        if partial and kind != "good":
+            allowed_clear.update((k, v[0]) for k, v in traj.items())
         if partial and kind == "local":
             expected_clear.extend((k, v[0]) for k, v in traj.items())
 
@@ -86,7 +89,8 @@ async def workflow_isolation(_):
             *(episode(i, *row, partial=partial) for i, row in enumerate(rows))
         )
     expect(
-        sorted(cleared) == sorted(expected_clear),
+        set(expected_clear) <= set(cleared) <= allowed_clear
+        and len(cleared) == len(set(cleared)),
         "Incorrect cleanup of remote trajectory shards",
     )
     expect(
