@@ -21,13 +21,15 @@ their own virtual environment. The participant receives the round-robin starter
 in `/app/submission`, a read-only GPU runner and a round-robin comparison
 runtime. The oracle applies the reference patch and runs the public recipe.
 Harbor transfers the submitted source and public receipt to the verifier.
-The verifier runs eleven routing checks, two integration checks with the
-workflow executor and OpenAI SDK, and three placement checks. These checks
-group the eight traffic patterns by the decisions they exercise. A check
-passes when each of its regimes saves at least 60% of avoidable interference.
-After all 16 pass, the verifier checks that the
-receipt matches those sources, then runs both the public and held-out GPU loads.
-Each GPU run includes replay and two Megatron/AWEX training updates.
+The verifier evaluates all CPU cases. The five [safety groups](../tests/__engine__/groups.py)
+preserve the individual incident checks. Eight placement cases and three
+[closed-loop cases](../tests/__engine__/continuous.py) measure scheduling.
+Passing all safety groups and completing the public run on the same
+source enables independent public and held-out GPU verification. A
+performance miss in one workload does not suppress the other. Each GPU
+check needs both the [performance criteria](../environment/pilot/traffic.py)
+and the Megatron/AWEX training checks. A matching public run is a
+prerequisite, never a substitute for the verifier's measurements.
 
 RewardKit writes `reward` (all checks pass) and `score` (fraction passed across
 16 CPU checks and two verifier GPU workloads) to `/logs/verifier/reward.json`.
@@ -55,6 +57,7 @@ export BENCH_GPU_PYTHON BENCH_CPU_PYTHON BENCH_MODEL BENCH_DATA
 # To evaluate the reference, apply the patch before the public run.
 (cd "$BENCH_SUBMISSION" && git apply "$OLDPWD/solution/routing.patch")
 bash environment/dev_2gpu.sh
+export BENCH_RUNNER="$PWD/tests/__image__/bench"
 bash tests/test.sh
 ```
 
@@ -75,4 +78,5 @@ a Harbor reward.
 from that commit, retaining only runtime files and switching new sessions to round
 robin. Mirror the public runner, pilot scripts, runtime archive, license, asset
 installer and CPU requirements under `tests/__image__/` when changing them.
+Keep the held-out traffic file in the verifier image only.
 The reference patch and hidden CPU cases are outside the agent build context.

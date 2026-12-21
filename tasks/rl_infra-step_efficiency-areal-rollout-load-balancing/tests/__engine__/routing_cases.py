@@ -14,6 +14,8 @@ import aiohttp
 
 from admission import (
     retire_late_acquire,
+    two_dropped_replies,
+    unconfirmed_cancellation,
     reconcile_missing_lease,
     owner_outage_isolation,
     shared_pool_probes,
@@ -27,6 +29,7 @@ from incidents import (
     stale_control_replies,
 )
 from placement import PLACEMENT_CASES
+from continuous import CONTINUOUS
 from replay import (
     acquire_new,
     all_release_attempts_fail,
@@ -319,7 +322,7 @@ async def recover_lost_acquire_reply(_):
             async with aiohttp.ClientSession() as http:
                 result = await client.execute(http, uuid4().hex, generate)
         expect(
-            len(grants) >= 2 and all(lease == grants[0] for lease in grants),
+            2 <= len(grants) <= 3 and all(lease == grants[0] for lease in grants),
             f"Lost acquire reply must recover the original lease: {grants}",
         )
         expect(
@@ -373,6 +376,7 @@ async def generation_outcomes(classifier):
 
 
 async def metadata_retries(classifier):
+    await two_dropped_replies()
     await recover_lost_acquire_reply(classifier)
     await recover_lost_release(classifier)
     await fence_unconfirmed_release(classifier)
@@ -381,7 +385,10 @@ async def metadata_retries(classifier):
 async def cancel_without_reply(classifier):
     await retire_late_acquire(classifier)
     await reconcile_missing_lease(classifier)
+    await unconfirmed_cancellation(classifier)
 
+
+# Each old incident still runs independently in a fresh process.
 
 CASES = (
     capacity_under_concurrency,
@@ -398,6 +405,7 @@ CASES = (
     workflow_isolation,
     proxy_delivery,
     *PLACEMENT_CASES,
+    *CONTINUOUS,
 )
 
 

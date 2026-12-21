@@ -17,12 +17,21 @@ backends and trainers rely on the following observable behavior.
   admin authentication. It retires an unsent request even if it arrives
   before the original route or during a pause. Other leases are independent.
   A stale run has no authority over the current run.
-- Metadata writes are confirmed by HTTP 200 with `{"status":"ok"}`.
-  Cancellation and release must remain possible independently of the failed
-  route or generation connection. The budget for a metadata operation, including retries, is
-  `metadata_timeout`. A failed connection must not prevent reconciliation
-  through a working connection. Generation must not start without a valid
-  grant. This includes missing, malformed and delayed replies.
+- A successful route returns a valid grant. Other metadata writes require
+  HTTP 200 with `{"status":"ok"}`. For acquisition, cancellation and
+  release allow at most **three total attempts per operation** (one
+  initial attempt and two retries). The entire operation, including any
+  backoff, shares one `metadata_timeout` deadline. Keep request identity,
+  lease and outcome unchanged. One or two immediately lost replies followed
+  by success within budget must allow the turn to complete once. A broken
+  connection must not prevent reconciliation on a working connection.
+  A structured stale-run rejection is terminal on its first occurrence.
+- Never start generation without a valid grant. If no grant can be
+  recovered, retire the unsent request even when the route could arrive
+  late. An unconfirmed cancellation blocks admission. The generation
+  itself has **zero retries**, including through an SDK configured with
+  two automatic retries. Explicit PAUSED or UNAVAILABLE reports are
+  control events governed separately below.
 - Unavailability is HTTP 503 with `detail.code=UNAVAILABLE` and
   `detail.retry_key` equal to `backend:<id>` for a bound owner when others
   are healthy, or `pool` for a pool outage. The control timeout is per
@@ -83,3 +92,59 @@ callers. The SDK must observe a client error before streaming or a typed
 error within an already open stream. A transport failure is a session
 system error, never a completion or a context overflow. Preserve valid
 streaming, tool-validation errors and context-overflow semantics.
+
+## Scheduling and scoring
+
+The registry can observe request and session identities, lifecycles,
+health, capacities, control state and its monotonic clock
+`self._clock()` in seconds. It does not receive future token counts or
+tool latency. Use bounded history per session and replica. With no
+elapsed service observations (an instantaneous cold burst), minimize
+active leases divided by capacity over all healthy replicas, including
+previous reservations. When there is timing evidence, the policy may
+trade current occupancy against future interference. An initially tied
+simultaneous wave of at most two arrivals must spread across distinct
+eligible replicas. A fully occupied replica must not take a new session
+when its identical peer is empty and has no competing work.
+
+Eight CPU cases cover first tool returns, repeated tool stages, concurrent
+turns, bursts, long decodes, residual service time, heterogeneous service
+and changes after publication. Each regime contains 48 waves. Sum the
+background generation seconds overlapping the next five seconds on each
+selected replica, counting concurrent calls separately. Double the
+contribution of calls already running for at least 120 seconds. Divide by
+replica capacity. Exclude the new wave. For k arrivals the uniform cost is
+k times the replica mean, and the best cost is the sum of the k smallest
+costs. Save at least 60% of the gap from uniform to best over each regime.
+
+Three continuous tests cover sustained arrivals, synchronized returns
+and successive training steps. Placement affects subsequent queueing,
+completion and tool return times. A replica has one FIFO service slot
+per capacity unit. Each test has six fixed streams of twelve waves.
+Against least outstanding requests with affinity, the median ratio of
+new-agent P95 over the six streams must be at most 0.90. In each stream
+the ratios for P95, total drain time and summed resident-agent latency
+must each be at most 1.10.
+
+Each GPU workload serves three-turn agents on two SGLang replicas with
+Qwen3-0.6B BF16. The harness executes real decodes with fixed budgets
+and a timed arithmetic tool. It replays compressed call lengths and
+waits in controlled bursts. Existing sessions may be busy or return
+during arrivals. A second, evenly loaded workload checks regressions.
+Training uses GSM8K separately on the same devices.
+
+Use four fixed dynamic pairs per workload, alternating the busy replica,
+with baseline-first order in pairs 1 and 4. The baseline places new
+sessions on the least occupied replica with affinity. Measure each new
+agent from scheduled arrival to session close, including tool time.
+P95 is nearest rank. For each metric use the median of candidate/baseline
+ratios. Require all of the following.
+
+- New-agent P95 ratio at most 0.92 for the long-decode workload and 0.94 for the tool-return workload. Win at least three of four pairs in each.
+- Whole-wave time ratio at most 1.05 and slowest resident time ratio at
+  most 1.10.
+- Whole-wave time ratio at most 1.08 on two evenly loaded control pairs.
+
+Every trial uses all its pairs. Round robin, tokens/s and SM utilization
+are reported for diagnosis. Missing work, wrong weights or a failed
+training check invalidates that performance point.

@@ -75,7 +75,15 @@ def main():
         and all((output / f"replay/busy-{index}.json").is_file() for index in (0, 1))
         and (output / "replay/paired-replay.json").is_file()
     )
+    performance_checks = {}
+    if passed:
+        from pilot.traffic import performance
+
+        metrics = json.loads((output / "replay/paired-replay.json").read_text())
+        performance_checks = performance(metrics, args.workload)
     receipt = {
+        "performance_checks": performance_checks,
+        "performance_passed": passed and all(performance_checks.values()),
         "workload": args.workload,
         "run_id": uuid4().hex,
         "passed": passed,
@@ -87,7 +95,12 @@ def main():
     (output / "gpu-result.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(
         json.dumps(
-            {"output": str(output), "run_id": receipt["run_id"], "passed": passed}
+            {
+                "output": str(output),
+                "run_id": receipt["run_id"],
+                "passed": passed,
+                "performance_checks": performance_checks,
+            }
         )
     )
     return int(not passed)

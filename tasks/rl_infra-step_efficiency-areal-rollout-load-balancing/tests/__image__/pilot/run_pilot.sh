@@ -41,8 +41,7 @@ fi
 nvidia-smi --id="$CUDA_VISIBLE_DEVICES" --query-gpu=index,uuid,name --format=csv > "$inventory_dir/gpu-inventory.csv"
 replay_status=0
 if [[ "${PILOT_PHASE:-both}" != train ]]; then
-timeout 12m python -u ./pilot/live_replay.py run --source "$run_dir/replay-runtime" --model "$model" --output "$replay_dir" \
-  --pairs "${PILOT_REPLAY_PAIRS:-2}" \
+timeout 25m python -u ./pilot/live_replay.py run --source "$run_dir/replay-runtime" --model "$model" --output "$replay_dir" \
   > "$replay_dir/driver.log" 2>&1 || replay_status=$?
 printf '%s\n' "$replay_status" > "$replay_dir/exit-code"
 if (( replay_status != 0 )); then
