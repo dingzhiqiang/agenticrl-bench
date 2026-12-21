@@ -1,3 +1,36 @@
+--- a/areal/engine/sglang_remote.py
++++ b/areal/engine/sglang_remote.py
+@@ -3,6 +3,8 @@
+ """CPU portion of the SGLang generation adapter for the rollout task."""
+
+ import json
++import re
++
+
+ class SGLangBackend:
+     @staticmethod
+@@ -20,7 +22,20 @@
+             return False
+         error = payload.get("error") if isinstance(payload, dict) else None
+         message = error.get("message") if isinstance(error, dict) else None
+-        return isinstance(message, str) and (
++        if not isinstance(message, str):
++            return False
++        counts = re.fullmatch(
++            r"Image count ([0-9]{1,9}) exceeds limit ([0-9]{1,9}) per request\.",
++            message,
++        )
++        if counts:
++            return int(counts[1]) > int(counts[2])
++        if message in (
++            "SGLang multimodal placeholders do not match the supplied media.",
++            "No data iterator found for token: <|video_pad|>",
++        ):
++            return True
++        return (
+             message.startswith(
+                 "Requested token count exceeds the model's maximum context length"
+             )
 --- a/areal/v2/inference_service/router/app.py
 +++ b/areal/v2/inference_service/router/app.py
 @@ -286,7 +286,10 @@
@@ -198,15 +231,16 @@
 
 
  @dataclass
-@@ -114,7 +253,6 @@
+@@ -114,7 +253,7 @@
      control_seq: int = -1
      version: int = 0
      last_command: SetPoolState | None = None
 -    round_robin_index: int = 0
++    pending_health: set[str] | None = None
      sessions: dict[str, str] = field(default_factory=dict)
      closed_sessions: set[str] = field(default_factory=set)
      session_outstanding: dict[str, int] = field(default_factory=dict)
-@@ -184,11 +322,31 @@
+@@ -184,11 +323,33 @@
                  raise RoutingError("SESSION_CLOSED")
              if pool.state != "READY":
                  raise RoutingError(pool.state)
@@ -215,6 +249,8 @@
 -                raise RoutingError("UNAVAILABLE")
 -            backend = candidates[pool.round_robin_index % len(candidates)]
 -            pool.round_robin_index += 1
++            if pool.pending_health:
++                raise RoutingError("UNAVAILABLE", retry_key=POOL_RETRY_KEY)
 +            bound = pool.sessions.get(request.session_id)
 +            if bound is not None:
 +                backend = pool.backends[bound]
@@ -243,7 +279,7 @@
              response = LeaseResponse(
                  lease_id=uuid.uuid4().hex,
                  backend_id=backend.spec.backend_id,
-@@ -199,6 +357,7 @@
+@@ -199,6 +360,7 @@
              pool.requests[request.request_id] = lease
              pool.leases[response.lease_id] = lease
              backend.outstanding += 1
@@ -251,7 +287,7 @@
              if request.session_id is not None:
                  pool.sessions[request.session_id] = response.backend_id
                  pool.session_outstanding[request.session_id] = (
-@@ -209,24 +368,60 @@
+@@ -209,24 +371,60 @@
      async def release(self, request: Release) -> None:
          async with self._lock:
              pool = self._pool(request.pool_id, request.run_id)
@@ -329,7 +365,7 @@
 
      @staticmethod
      def _remove_closed_binding(pool: Pool, session_id: str | None) -> None:
-@@ -241,6 +436,10 @@
+@@ -241,6 +439,10 @@
              pool = self._pool(request.pool_id, request.run_id)
              if pool.state == "CLOSED":
                  return
@@ -340,7 +376,7 @@
              pool.closed_sessions.add(request.session_id)
              # The session tombstone now rejects retries of finished requests.
              # Keep active leases so a lost acquire reply can still be retried
-@@ -281,6 +480,7 @@
+@@ -281,6 +483,7 @@
                  # teardown, never a lease TTL or a hot takeover mechanism.
                  for backend in pool.backends.values():
                      backend.outstanding = 0
@@ -348,7 +384,7 @@
              if request.state == "CLOSED":
                  # Keep the pool registration/control fence so delayed register
                  # cannot resurrect this run, but discard all execution history.
-@@ -291,6 +491,13 @@
+@@ -291,6 +494,14 @@
                  pool.sessions.clear()
                  pool.closed_sessions.clear()
                  pool.session_outstanding.clear()
@@ -359,9 +395,26 @@
 +                    backend.durations.clear()
 +                    backend.cycles.clear()
 +                    backend.last_sample = None
++            pool.pending_health = None
              pool.state = request.state
              pool.version = request.weight_version
              pool.control_seq = request.control_seq
+@@ -318,6 +529,9 @@
+
+     async def health_targets(self) -> list[tuple[str, str, str, str, int]]:
+         async with self._lock:
++            for pool in self._pools.values():
++                if pool.state == "READY" and pool.pending_health is None:
++                    pool.pending_health = set(pool.backends)
+             return [
+                 (
+                     pool_id,
+@@ -351,3 +565,5 @@
+                 # its failure nor its success describes the current generation.
+                 return
+             pool.backends[backend_id].healthy = healthy
++            if control_seq is not None and pool.pending_health:
++                pool.pending_health.discard(backend_id)
 --- a/areal/v2/inference_service/router/client.py
 +++ b/areal/v2/inference_service/router/client.py
 @@ -5,6 +5,7 @@
@@ -394,7 +447,20 @@
  T = TypeVar("T")
  current_backend_session: ContextVar[str | None] = ContextVar(
      "backend_session", default=None
-@@ -79,6 +88,8 @@
+@@ -49,6 +58,12 @@
+
+ class GenerationRejectedError(Exception):
+     """A backend adapter confirmed rejection before scheduling generation."""
++
++
++class GenerationConnectionError(GenerationRejectedError):
++    """No request reached the generation backend."""
++
++    code = "generation_connection_failed"
+
+
+ class RouteClient:
+@@ -79,6 +94,8 @@
          self._closed: set[str] = set()
          self._failed = False
          self._tasks: set[asyncio.Task] = set()
@@ -403,7 +469,7 @@
 
      def set_sender_state(self, paused: bool, control_seq: int) -> None:
          with self._lock:
-@@ -88,46 +99,143 @@
+@@ -88,46 +105,143 @@
                  raise RoutingError("STALE_CONTROL")
              if self._failed and not paused:
                  raise RoutingError("FAILED")
@@ -570,7 +636,7 @@
 
      async def release(
          self, session: aiohttp.ClientSession, lease: LeaseResponse, outcome: str
-@@ -244,7 +352,7 @@
+@@ -244,7 +358,7 @@
          execution: Execution,
          generate: Callable[[LeaseResponse], Awaitable[tuple[T, str]]],
      ) -> tuple[T, int]:
@@ -579,7 +645,7 @@
          while True:
              with self._lock:
                  closed = execution.session_id in self._closed
-@@ -256,8 +364,12 @@
+@@ -256,8 +370,12 @@
                  raise RoutingError("FAILED")
              if paused:
                  # Intentional training pauses do not consume the health budget.
@@ -593,7 +659,7 @@
                  continue
              # The ID is reused by _post's HTTP retries, never by a second generate.
              request = {
-@@ -267,12 +379,15 @@
+@@ -267,12 +385,15 @@
                  "session_id": execution.session_id,
              }
              try:
@@ -613,7 +679,7 @@
                      await asyncio.sleep(0.05)
                      continue
                  if exc.code == "UNAVAILABLE":
-@@ -285,23 +400,24 @@
+@@ -285,23 +406,24 @@
                              or seq != self._control_seq
                          )
                      if interrupted:
@@ -650,3 +716,26 @@
              with self._lock:
                  # Registration and pause/close are mutually exclusive. Once
                  # registered, the task owns terminal response + release, even
+--- a/areal/v2/inference_service/router/transport.py
++++ b/areal/v2/inference_service/router/transport.py
+@@ -3,8 +3,19 @@
+
+ from contextlib import asynccontextmanager
+
++import aiohttp
++
++from areal.v2.inference_service.router.client import GenerationConnectionError
++
+
+ @asynccontextmanager
+ async def generation_response(session, method, url, **kwargs):
+-    async with session.request(method, url, **kwargs) as response:
++    kwargs["allow_redirects"] = False
++    try:
++        response = await session.request(method, url, **kwargs)
++    except aiohttp.ClientConnectorError as exc:
++        raise GenerationConnectionError("Failed to connect before generation") from exc
++    async with response:
++        if 300 <= response.status < 400:
++            raise RuntimeError("Unexpected redirect after generation dispatch")
+         yield response

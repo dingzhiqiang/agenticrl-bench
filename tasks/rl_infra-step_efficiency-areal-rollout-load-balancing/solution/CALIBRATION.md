@@ -1,221 +1,190 @@
-# Task calibration
+# AReaL rollout load balancing · 1.7
 
-Version 1.6 has eight correctness checks and eight online placement profiles.
-It retains the version 1.3 failure scenarios inside the first eight checks.
-A submission earns one CPU pass per check or profile. Two independent GPU
-workloads bring the total to 18.
+The [task](../instruction.md) asks for one working Router. Each CPU check
+exercises a separate behavior of that implementation. A participant can
+pass a check without identifying the historical bug or reproducing a
+particular patch.
 
-## Local CPU results
+## First attempts
 
-| Submission | Correctness | Placement | CPU total |
-| --- | ---: | ---: | ---: |
-| Starter | 0/8 | 0/8 | 0/16 |
-| Round robin with session affinity | 0/8 | 0/8 | 0/16 |
-| Frozen GPT-6.2 Sol high from an earlier task | 2/8 | 0/8 | 2/16 |
-| Frozen GPT-6.3 Astra max from 1.2 | 3/8 | 0/8 | 3/16 |
-| Frozen GPT-6.3 Astra max, two submissions from 1.3 | 7/8 each | 0/8 each | 7/16 each |
-| Version 1.3 reference, uniform at a tie | 8/8 | 0/8 | 8/16 |
-| Oldest active request as the only tie-breaker | 8/8 | 0/8 | 8/16 |
-| Five-second return decay as the only tie-breaker | 8/8 | 0/8 | 8/16 |
-| Frozen GPT-6.3 Astra max from 1.4 | 8/8 | 1/8 | 9/16 |
-| Version 1.4 reference | 8/8 | 1/8 | 9/16 |
-| Frozen GPT-6.3 Astra max from 1.5 | 8/8 | 2/8 | 10/16 |
-| Version 1.5 reference | 8/8 | 3/8 | 11/16 |
-| Reference assuming five more seconds for every active generation | 8/8 | 2/8 | 10/16 |
-| Reference using simple return decay instead of observed cycles | 8/8 | 5/8 | 13/16 |
-| Reference without replica statistics for new sessions | 8/8 | 6/8 | 14/16 |
-| Reference retaining statistics across weight updates | 8/8 | 7/8 | 15/16 |
-| Fresh GPT-6.3 Astra max on 1.6 | 8/8 | 7/8 | 15/16 |
-| Version 1.6 reference | 8/8 | 8/8 | 16/16 |
+Three independent GPT-6.3 Astra max sessions received the same instructions,
+[lease contract](../environment/lease-contract.md) and starter. Each worked
+in a separate directory without the verifier, reference, prior solutions
+or feedback from the other attempts. We froze the participant files, tests
+and reference before starting. We ran the public GPU recipe for each
+submission on a separate pair of devices after submission. The sessions
+had CPU access during development.
 
-A fresh GPT-6.3 Astra max submission scored 15/16 on version 1.4.
-Version 1.5 added mixed traffic. On that version the frozen 1.4 submission
-scored 9/16 and a fresh submission scored 14/16. It missed long decodes
-about to finish and first tool waits without personal history. The 1.6
-totals above use the same frozen code from each earlier round.
-Earlier submissions informed test development, so those rescored results
-are calibration data.
+| Attempt | Routing and recovery / 13 | Placement / 3 | CPU / 16 | Missed checks | Score / 1 | Reward |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| A | 13 | 3 | 16 | None | 1.0000 | 1 |
+| B | 13 | 3 | 16 | None | 1.0000 | 1 |
+| C | 13 | 3 | 16 | None | 1.0000 | 1 |
 
-For the final attempt, a fresh GPT-6.3 Astra max session received the
-1.6 instructions, contract and starter without the verifier, reference or
-previous submissions. The participant inputs and CPU grader were frozen
-before this attempt. We ran the same submission twice. Both runs passed
-15/16, with `partial = 0.9375`, `score = 0.8333` and `reward = 0`.
-This measures one submission. It does not estimate pass@k.
+The CPU passes reproduced in two independent runs per submission. All
+three solved the same sixteen checks. The lowest margin occurred on the
+basic burst replay. A saved 93.87% of the avoidable overlap there, B saved
+79.88% and C saved 84.53%. Two extra seeds also passed for all three.
+The CPU suite did not separate the fresh submissions.
 
-Only mixed `tail_interference` failed. The policy saved 1.42% of the
-avoidable overlap there against a 60% requirement. Its uncertainty window
-increased with the full request duration. With 180 seconds elapsed, it
-predicted five seconds of work in the next five seconds for both a
-181-second and a 192-second history. Two extra seeds reproduced this miss.
-The independent GPU diagnostics cannot override a failed CPU check.
+We separately checked two limitations after submissions were frozen.
 
-The oldest-request control sends a tie to the replica whose oldest request
-started most recently. The return control divides recent completions by
-capacity with linear decay over five seconds. Each helps in one basic
-profile. Neither alone handles the corresponding mixed traffic.
+- In a previously polled pool, only two replicas were healthy before a
+  training pause. We resumed with eight available and sent 32 requests
+  before the poller could wake up. A, B and the reference admitted 16 on
+  each of the two previously healthy replicas. C waited for fresh reports.
+  Once the sweep completed, all four evenly split a new wave. Case 12 in
+  this version starts checking after the poller asks for targets.
+- We replayed the five additional placement profiles from 1.6. A passed
+  two and B and C passed one each. All three missed first tool waits,
+  changing replica service times and shifts after weight updates. The
+  reference passed all five. These probes were outside the frozen 1.7
+  rubric and do not change any score.
 
-Disabling cycle estimates loses profiles 10, 11 and 14. Removing replica-level
-fallbacks loses 10 and 13. Carrying observations across weight publication
-loses only 16. Counting each completed sibling separately still passes with
-the reference's filtering, so the grader allows different estimators.
+The tests exercise Router behavior. They do not test the workflow
+executor's treatment of failed episodes or the HTTP retry instructions
+returned to a caller by an OpenAI-compatible proxy.
 
-The reference stores bounded histories by session and replica. At a tie it
-uses previous observations consistent with the elapsed generation or tool
-wait. For example, a two-second generation cannot explain a request still
-active after ten seconds. The reference uses replica statistics for new
-sessions and clears estimates at publication while keeping session bindings.
-Only a session's final overlapping completion starts an idle interval.
-The estimator looks for repeating sequences of waits, compares durations
-following similar waits and expires stale replica history after a lull.
+RewardKit reports `partial` as the CPU fraction and `score` as passes out
+of 18 including the two verifier GPU workloads. A missing verifier pass
+counts as zero. The binary `reward` requires all 18 checks and a matching
+successful public receipt. A separate GPU experiment cannot compensate for
+a CPU failure. These are local measurements.
 
-For these runs, RewardKit reports `partial = CPU passes / 16` and
-`score = CPU passes / 18`. These CPU-only runs have `reward = 0`.
-The separate GPU experiments below are excluded from those rewards. These local results do not establish a leaderboard
-score or a model pass rate.
+## What each CPU check exercises
 
-## Correctness
+The implementation lives in [routing_cases.py](../tests/__engine__/routing_cases.py),
+[admission.py](../tests/__engine__/admission.py),
+[incidents.py](../tests/__engine__/incidents.py) and
+[replay.py](../tests/__engine__/replay.py). The final three checks use
+[placement.py](../tests/__engine__/placement.py).
 
-| # | Check | Behavior under test |
+| # | Check | Observable behavior |
 | --- | --- | --- |
-| 1 | `capacity_under_concurrency` | Select a healthy minimum across all capacities. Concurrent retries reserve once. Tool waits do not consume capacity. |
-| 2 | `binding_lifecycle` | Preserve the owner through retries, close, temporary outages and weight publication. Drain late grants without generating on old weights. |
-| 3 | `generation_outcomes` | Release confirmed text or multimodal overflow. Preserve uncertain generations on their owner and stop admissions. |
-| 4 | `metadata_retries` | Recover a lost grant or release exactly once. Handle pending acknowledgements and stale runs. |
-| 5 | `cancel_without_reply` | Retire a request even before it arrives. Check identity, authentication, total retry budget and concurrent turns. |
-| 6 | `unconfirmed_cancellation` | Fence uncertain metadata updates without damaging the replacement run. |
-| 7 | `owner_outage_isolation` | Keep healthy owners serving, preserve a deadline across callers, and let a new turn discover recovery. |
-| 8 | `shared_pool_probes` | Share probes among 12 owner waiters or 49 pool waiters. A pre-outage grant delivered late cannot reopen a pool. |
+| 1 | `capacity_under_concurrency` | Concurrent arrivals see prior reservations. Concurrent retries of one request consume one slot. |
+| 2 | `weighted_replica_selection` | Find the minimum outstanding count divided by capacity across healthy replicas, including pools larger than two. |
+| 3 | `session_affinity` | A tool wait frees capacity. The next turn returns to its original replica even when another replica is idle. |
+| 4 | `binding_lifecycle` | Race close with a retry. Recover the live lease, drain once and reclaim completed IDs after 96 turns. |
+| 5 | `metadata_retries` | Lose a grant or release reply. Recover over an independent connection without replaying generation. Fence unresolved releases. |
+| 6 | `cancel_without_reply` | Retire a request before a late grant arrives. Authenticate cancellation, bound retries and preserve concurrent turns. |
+| 7 | `generation_transport` | Refuse the initial TCP connection, disconnect after receiving a POST, redirect it or time it out. Only a proven pre-send failure frees capacity on error. |
+| 8 | `generation_outcomes` | Reuse capacity after a confirmed context or media rejection. Keep ambiguous executions outstanding on their owner, including near matches and identical bodies with status 500. |
+| 9 | `owner_outage_isolation` | Keep other owners serving. Share one deadline across successive waiters, then give a new outage a full budget after a successful acquire. |
+| 10 | `shared_pool_probes` | Limit probes from 49 waiters during a pool outage. Recover even when an old grant arrives late. |
+| 11 | `weight_publication` | Drain leases before publication. Return a delayed grant as `not_sent`, ignore old health reports and generate once on new weights. |
+| 12 | `resume_health_sweep` | After polling starts, wait for all eight replicas to report in this READY phase. Count negative reports, ignore stale and duplicate ones, and keep pools separate. |
+| 13 | `stale_control_replies` | Fence an unconfirmed cancellation without affecting a replacement run. Reject the effect of an old 503 delivered after admission reopens. |
+| 14 | `tail_interference` | At equal load, distinguish long generations about to finish from ones that will keep running. |
+| 15 | `tool_cadence` | Predict returning sessions from observed tool waits and recurring sequences. |
+| 16 | `mixed_burst` | Place two arrivals among eight unequal replicas while long decodes and returning sessions compete. |
 
-The failure scenarios draw on the AReaL fixes for [session cleanup](https://github.com/areal-project/AReaL/pull/1847),
-[release handling](https://github.com/areal-project/AReaL/pull/1923),
-[multimodal overflow](https://github.com/areal-project/AReaL/pull/1973)
-and [uncertain acquisition](https://github.com/areal-project/AReaL/pull/2073).
-The verifier exercises the submitted registry and client over local HTTP,
-including replies dropped after the Router commits the operation.
+For cases 14–16, each regime must save at least 60% of the avoidable
+five-second overlap relative to uniform choice. Each regime has 48 waves.
+All three profiles use basic and mixed traffic. Tool and burst profiles also
+use ordered histories. An independent integration over event intervals and
+enumeration of candidate choices verified all 384 waves. The reference
+saved at least 98.19% of the gap in each regime. Two additional seeds
+produced a minimum gain of 95.56%. This ratio measures the
+synthetic workload only.
 
-## Online placement
+## Regression evidence
 
-The verifier runs 48 basic waves and 48 mixed waves per profile. Profiles
-11–15 each have 48 additional waves with order-dependent traffic. Each wave
-starts with a fresh pool and a monotonic clock. Health changes establish the
-initial bindings. All replicas are available for the scored decisions. The
-future event schedule stays in the verifier.
+We replayed historical components with the remaining code held fixed within
+each comparison. The earlier task versions had no separate generation
+transport module. We supplied the new starter transport for those snapshots.
 
-| # | Profile | Basic traffic | Mixed traffic |
-| --- | --- | --- | --- |
-| 9 | `tail_interference` | Protect a long generation while a younger turn shares its replica. | Some long generations are about to end. Compare their remaining work. |
-| 10 | `first_tool_wait` | Exclude closed sessions and failed generations. | First waits have no individual history. Earlier sessions on the replica give evidence about return times. |
-| 11 | `tool_cadence` | Estimate recurring tool waits with jitter and occasional stalls. | Short and long waits occur in one session. The current wait has outlasted the short ones. |
-| 12 | `remaining_decode` | Use past turn lengths to predict remaining decode time. | Quick generations dominate the history but a slower mode is still active. |
-| 13 | `replica_service` | Learn different service times from earlier sessions. | Estimate a cold start on replicas with different long requests and many short jobs. |
-| 14 | `mixed_burst` | Place a pair of arrivals on eight unequal replicas. | Both generation times and returning turns have multiple durations. |
-| 15 | `concurrent_turns` | Handle overlapping turns, out-of-order releases, unsent requests and retries. | Short siblings can skew the history of the main turn. |
-| 16 | `changed_epoch` | Adapt to changed generation durations after a weight update. | Tool patterns change as well. Several turns can return within five seconds. |
+| Component | Failing behavior reproduced | Effect of the fix |
+| --- | --- | --- |
+| Router client, AReaL [#2073](https://github.com/areal-project/AReaL/pull/2073) | The client from `28584fd78` failed 9, 10 and 13. After `8a19f7d39` only 9 of those three still failed. | Resetting the outage deadline on success in `8a960cf20` passed all three. The totals were 7, 9 and 10 out of 16 respectively. |
+| Generation request, [#2075](https://github.com/areal-project/AReaL/pull/2075) | The request block before `dc84cdcc3` fenced the pool when no connection was established. | The updated block passed case 7, including the redirect and post-send failures. |
+| SGLang rejection classification, [#2071](https://github.com/areal-project/AReaL/pull/2071), [#2144](https://github.com/areal-project/AReaL/pull/2144), [#2171](https://github.com/areal-project/AReaL/pull/2171) | Successive classifiers missed a placeholder mismatch, an image limit or a missing video input. | Replaying the extracted methods through the Router passed case 8 once all three were handled. |
+| First health sweep after training | Early positive replies attracted the next wave while other workers were still reporting. | The 1.6 reference failed case 12. The 1.7 reference served the first wave across all healthy reporters. |
 
-The additional waves in 11 and 14 combine multiple stages of a repeating
-tool workflow. In 12 the length of a generation depends on the wait before
-it. In 13 old history becomes misleading after an idle period. In 15 a
-short branch finishes last, so a single call's duration understates the
-time that the session was busy.
+The HTTP test uses loopback sockets and checks requests received by the
+server. The media test replays structured response bodies through the
+classifier and checks the effect on the live lease count and next admission.
+The first-sweep scenario reproduces the order of events with a controlled
+registry. These comparisons isolate components, so the totals describe
+task snapshots rather than full historical training builds.
 
-The [participant instructions](../instruction.md) define the five-second
-overlap cost. For each traffic regime, sum the selected, uniform and
-hindsight costs across its waves. Each regime must achieve
-`(uniform - selected) / (uniform - hindsight) >= 0.60`, and all routing
-invariants must hold. The reference saved at least 96.85% of the gap in
-each regime. A separate check integrated the work between consecutive
-events and enumerated the possible placements for all 1,008 waves.
-Two extra seeds also passed all regimes, with a minimum gain of 93.3%.
-These synthetic traffic measurements describe the scheduling objective
-only. They do not estimate a speedup on production traffic.
+## Earlier solutions on the frozen tests
 
-To inspect one case on CPU, run from the task root with Python 3.12 and
-`environment/requirements.txt` installed. Set `SUBMISSION` to the directory
+| Snapshot | Routing and recovery / 13 | Placement / 3 | CPU / 16 |
+| --- | ---: | ---: | ---: |
+| Starter | 0 | 0 | 0 |
+| Round robin with session affinity | 1 | 0 | 1 |
+| Earlier GPT-6.2 Sol high | 5 | 0 | 5 |
+| GPT-6.3 Astra max from 1.2 | 5 | 0 | 5 |
+| GPT-6.3 Astra max from 1.3, two attempts | 9 each | 0 each | 9 each |
+| GPT-6.3 Astra max from 1.4 | 10 | 1 | 11 |
+| GPT-6.3 Astra max from 1.5 | 10 | 0 | 10 |
+| GPT-6.3 Astra max from 1.6 | 10 | 2 | 12 |
+| 1.6 reference | 10 | 3 | 13 |
+| 1.7 reference | 13 | 3 | 16 |
+
+Earlier attempts informed test design. The first-attempt results above
+use new sessions. To reproduce a single check from the task root, install
+the CPU requirements with Python 3.12 and set `SUBMISSION` to the directory
 containing `areal/`.
 
 ```bash
-python tests/__engine__/routing_cases.py --case mixed_burst "$SUBMISSION"
+python tests/__engine__/routing_cases.py --case generation_transport "$SUBMISSION"
 python tests/__engine__/grade.py --cpu-only "$SUBMISSION"
 ```
 
-## Real two-GPU replay on an earlier routing build
+## Local two-GPU measurements
 
-Each of two NVIDIA L20D GPUs served its own Qwen3-0.6B BF16 SGLang replica.
-With two long requests running on one replica, the reference sent a new
-session to the idle replica in both mirror configurations. The short response
-arrived about ten seconds before the earliest long request finished. The
-second turn stayed on its original replica. Round robin with affinity sent a
-new session to the busy replica in the negative control.
+Each row compares round robin with affinity to the submitted Router on
+the same two GPUs. Each GPU runs one Qwen3-0.6B BF16 SGLang replica. The
+SM gap is the absolute difference in mean NVML GPM `SM_UTIL` between the
+devices. Compare each submission with its own baseline. The grader checks
+which replica served each turn and how training progressed. It reports
+timings without a fixed speedup requirement.
 
-Two paired repetitions per traffic profile compared the reference Router
-with round robin plus affinity. Each short wave contained 13 two-turn sessions.
-
-| Traffic | Short-session P95, round robin → reference | Effective short output tokens/s, round robin → reference |
-| --- | --- | --- |
-| Skewed | 8.48 → 7.46 s | 147.6 → 167.5 |
-| Uniform | 3.66 → 3.74 s | 341.9 → 335.3 |
-
-On skewed traffic the difference between the two GPUs' average NVML GPM
-`SM_UTIL` readings decreased from 2.25 to 1.60 percentage points.
-The grader reports these measurements without imposing a fixed speedup threshold.
-
-## Two-GPU validation before the address fix
-
-The public replay used Qwen3-0.6B BF16 with two SGLang replicas and 16
-two-turn sessions per short wave. Each profile used two paired runs.
-The reference sent both turns to GPU 1 with GPU 0 busy and to GPU 0 with
-GPU 1 busy. The baseline was round robin with affinity.
-
-| Traffic | Short P95, baseline → reference | Short tokens/s | Gap between GPUs' average NVML GPM SM utilization |
-| --- | ---: | ---: | ---: |
-| Skewed | 9.12 → 8.54 s | 168.7 → 180.1 | 2.01 → 1.59 pp |
-| Uniform | 4.19 → 4.22 s | 366.9 → 365.8 | 0.05 → 0.06 pp |
-
-The local CUDA runtime reported two NVIDIA L20D devices with compute capability
-10.3. This run used PyTorch 2.13.0+cu130, SGLang 0.5.20 and an AReaL runtime
-with compatibility changes in the AWEX adapter and plugin. The committed
-runner targets SGLang 0.5.10.post1 on H100. An earlier run of that pinned
-stack on the local device failed during warm-up with a missing CUDA kernel
-image.
-
-The initial integration run exposed a missing `workflow_kwargs` argument
-when submitting the in-flight weight probe. After fixing the call in both
-images, the 1.6 reference completed the public run in about 7 min 37 s.
-Both AWEX readers applied versions 1 and 2. The delayed version 0 lease
-was released as `not_sent`. A single generation produced four version 1
-tokens after admission reopened. The trainer completed both steps and
-all 14 training checks passed. The startup log included nonfatal
-`/freeze_gc` connection warnings. The final `FAILED` pool event came
-from the shared Router shutdown fence after training completed.
-
-The public run is a diagnostic. The two independent H100 verifier workloads
-remain unverified. No full-task or leaderboard result is claimed.
-
-### Checking the public workload with strict backend address validation
-
-The original probe added a path to the backend address to identify the
-lease. The 1.6 Astra submission reused the registration validator, which
-accepts HTTP(S) origins only. It rejected the probe address and the
-training driver timed out. We replaced the path with one loopback port
-per lease and checked that retrying the same lease reuses its port.
-The submission, CPU grader and training assertions stayed unchanged.
-
-We repeated the public workload for both submissions using separate GPU
-pairs on the same host. Each row compares two paired runs against round
-robin with affinity on the same devices. The two submissions ran on
-different devices, so compare each with its own baseline.
-
-| Submission | Traffic | Short P95, baseline → submission | Short tokens/s | SM utilization gap |
+| Submission and run | Traffic | Short P95 (s) | Short tokens/s | SM utilization gap (pp) |
 | --- | --- | ---: | ---: | ---: |
-| Reference | Skewed | 9.20 → 8.59 s | 167.7 → 179.0 | 2.09 → 1.60 pp |
-| Reference | Uniform | 4.38 → 4.34 s | 350.8 → 353.8 | 0.09 → 0.09 pp |
-| Astra | Skewed | 9.20 → 8.83 s | 167.3 → 176.1 | 1.92 → 1.58 pp |
-| Astra | Uniform | 4.23 → 4.23 s | 364.5 → 363.3 | 0.09 → 0.05 pp |
+| Reference, public | Skew | 9.30 → 8.81 | 165.1 → 174.6 | 1.89 → 1.52 |
+| Reference, public | Uniform | 4.36 → 4.42 | 352.3 → 351.9 | 0.10 → 0.10 |
+| Reference, public rerun | Skew | 9.31 → 8.63 | 166.3 → 178.9 | 1.89 → 1.43 |
+| Reference, public rerun | Uniform | 4.29 → 4.27 | 358.8 → 360.6 | 0.09 → 0.07 |
+| Reference, held-out | Skew | 8.41 → 7.82 | 149.6 → 159.9 | 2.32 → 2.02 |
+| Reference, held-out | Uniform | 3.69 → 3.70 | 340.6 → 337.1 | 0.24 → 0.22 |
+| A, public | Skew | 9.04 → 8.48 | 170.0 → 181.1 | 1.96 → 1.62 |
+| A, public | Uniform | 4.24 → 4.37 | 362.3 → 357.2 | 0.01 → 0.01 |
+| A, public rerun | Skew | 9.08 → 8.62 | 169.4 → 178.4 | 1.91 → 1.64 |
+| A, public rerun | Uniform | 4.32 → 4.32 | 356.9 → 355.4 | 0.08 → 0.05 |
+| A, held-out | Skew | 8.93 → 7.71 | 141.7 → 162.5 | 2.18 → 1.48 |
+| A, held-out | Uniform | 3.77 → 3.76 | 332.8 → 332.4 | 0.24 → 0.25 |
+| B, public | Skew | 9.39 → 8.90 | 164.7 → 173.6 | 1.91 → 1.52 |
+| B, public | Uniform | 4.29 → 4.25 | 360.6 → 361.2 | 0.03 → 0.02 |
+| B, public rerun | Skew | 9.32 → 8.71 | 167.0 → 177.1 | 1.98 → 1.58 |
+| B, public rerun | Uniform | 4.22 → 4.22 | 365.5 → 365.7 | 0.06 → 0.07 |
+| B, held-out | Skew | 8.54 → 7.97 | 147.4 → 157.3 | 2.19 → 2.01 |
+| B, held-out | Uniform | 3.71 → 3.60 | 339.9 → 346.9 | 0.27 → 0.26 |
+| C, public | Skew | 9.08 → 8.51 | 169.3 → 180.8 | 1.90 → 1.59 |
+| C, public | Uniform | 4.28 → 4.24 | 360.2 → 363.6 | 0.05 → 0.01 |
+| C, public rerun | Skew | 9.11 → 8.54 | 169.4 → 179.9 | 1.94 → 1.60 |
+| C, public rerun | Uniform | 4.18 → 4.17 | 367.8 → 368.9 | 0.02 → 0.01 |
+| C, held-out | Skew | 8.41 → 7.44 | 148.4 → 168.1 | 2.28 → 1.63 |
+| C, held-out | Uniform | 3.61 → 3.61 | 346.8 → 346.9 | 0.38 → 0.32 |
 
-Both unchanged submissions passed the two mirrored placements and all 14
-training checks in the corrected public runner. Both applied two updates
-on each reader and generated exactly once on version 1 for the delayed
-request. The saved receipts matched the sources used in CPU grading.
-We ran Astra's public workload separately for diagnosis. Its failed CPU
-profile still prevents entry to GPU grading, so its reward is unchanged.
+The reference completed the public recipe and both independent verifier
+workloads. Each run used a fresh output directory. Both mirrored probes
+stayed on the less busy GPU for the second turn. All 14 training checks
+passed, including the delayed grant, single generation under updated
+weights, two Megatron updates and both AWEX readers receiving both versions.
+
+All three submissions also passed both independent workloads. Across
+the reference and three attempts, 12 distinct GPU runs each passed the
+14 training checks. Restoring the four public bundles reproduced every
+submitted Python source hash. Pairing B's submission with A's public
+receipt prevented GPU grading. The local test used the task's test.sh
+and RewardKit 0.2.3, forwarding the GPU commands to a single host via Ray.
+The available GPU pairs shared this host during some runs. Short-session
+P95 improved under skew. Uniform traffic occasionally regressed.
+
+The local devices reported NVIDIA L20D with compute capability 10.3.
+The local stack used PyTorch 2.13.0+cu130 and SGLang 0.5.20 with compatibility
+changes confined to the AWEX adapter and plugin. The committed image targets
+SGLang 0.5.10.post1 on H100. These measurements do not establish an H100
+Harbor or leaderboard result.

@@ -52,6 +52,61 @@ by a different caller. Success elsewhere cannot reset it. A new sender
 control epoch clears old outage state. Ignore late failures from an older
 epoch when accounting for the current one.
 
+## Opening a pool after training
+
+The registry also runs without a background poller. In that mode registration
+and manual `update_health` calls are authoritative. In polling mode the
+first call to `health_targets()` in each READY phase starts a health sweep.
+Until every registered replica for that pool has reported its current
+`control_seq`, refuse new leases with `UNAVAILABLE` and retry key `pool`.
+Active request retries must still recover their lease. A second targets
+read must not discard replies already received. Count a negative result as
+a report and exclude that replica. Duplicate reports, manual changes without
+a sequence and replies from other pools or epochs cannot fill a missing
+slot. Once complete, serve all healthy replicas and apply later changes
+normally. A pause supersedes the previous sweep. Do not issue probes while
+paused or wait on network I/O under the registry lock.
+
+A sender may receive an old unavailability reply after reopening. It must
+neither consume the new timeout budget nor prevent a healthy request from
+proceeding. Retry admission immediately in the current epoch without the
+one-second outage backoff. Each control epoch must recover independently.
+
+## Direct generation and SGLang validation
+
+Keep the async context manager `generation_response(session, method, url,
+**kwargs)` in `router/transport.py`. It wraps exactly one routed aiohttp
+request. Forward the method, URL, payload and timeout. Yield the live
+response for normal parsing. Never follow a redirect. A failure to establish
+the initial connection must surface as `GenerationConnectionError` (define
+it in `router/client.py` as a subclass of `GenerationRejectedError` with
+`code = "generation_connection_failed"`). Release as `failed` and keep the
+pool available. After dispatch, a broken connection, an ambiguous timeout or
+a redirect cannot prove that execution was skipped. Fail closed. Never resend
+the request to another replica.
+
+Besides confirmed context overflow, the following SGLang validation errors
+are conclusive only in a structured HTTP 400 `error.message` string. Match
+the complete messages, including punctuation.
+
+- `SGLang multimodal placeholders do not match the supplied media.`
+- `Image count N exceeds limit M per request.` where N and M are each one
+  to nine ASCII decimal digits, and N is strictly greater than M.
+- `No data iterator found for token: <|video_pad|>`
+
+Use `SGLangBackend.is_generation_rejection`. Release a confirmed rejection
+as `failed` once. Unknown errors, lookalikes and malformed bodies must
+retain the uncertain lease. Do not classify by status alone.
+
+## Session cleanup
+
+Discard completed leases and their lease IDs. Keep enough identity to deduplicate
+requests until session close, then forget that session's completed request
+IDs. Keep the closed session ID to fence later turns. Do not discard
+outstanding work on a timer. A release racing with close must leave no
+per-request history once both finish. A completed sessionless request
+remains deduplicated until pool closure.
+
 ## Existing behavior
 
 | Event | Expected outcome |

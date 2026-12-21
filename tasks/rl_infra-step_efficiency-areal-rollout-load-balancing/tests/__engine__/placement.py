@@ -57,26 +57,6 @@ def tail_interference(i, rng, rank, capacity):
         yield Turn(i, uuid4().hex, -250, -0.4, "aborted", close=True)
 
 
-def first_tool_wait(i, rng, rank, capacity):
-    for _ in range(capacity):
-        session = uuid4().hex
-        stop = -rng.uniform(7, 12) if rank == 0 else -rng.uniform(0.1, 0.8)
-        yield Turn(i, session, stop - 4, stop)
-        if rank:
-            yield Turn(i, session, rng.uniform(0.5, 1.5), 6.5)
-        # Recent activity is not necessarily an open tool wait.
-        for _ in range(rng.randint(1, 4)):
-            outcome = rng.choice(("failed", "aborted", "not_sent", "completed"))
-            yield Turn(
-                i,
-                uuid4().hex,
-                -2,
-                -rng.uniform(0.01, 0.4),
-                outcome,
-                close=outcome == "completed",
-            )
-
-
 def tool_cadence(i, rng, rank, capacity):
     # A less recent completion can be closer to its next turn.
     for _ in range(capacity):
@@ -85,34 +65,6 @@ def tool_cadence(i, rng, rank, capacity):
         yield from recurring(
             i, rng, service=5, gap=gap, offset=gap - until, active=False
         )
-
-
-def remaining_decode(i, rng, rank, capacity):
-    for _ in range(capacity):
-        service = rng.uniform(7.5, 16)
-        left = rng.uniform(0.9, 1.9) if rank == 0 else rng.uniform(5.2, 7)
-        yield from recurring(
-            i, rng, service=service, gap=9, offset=service - left, active=True
-        )
-
-
-def replica_service(i, rng, rank, capacity):
-    # A first turn lacks personal history. Peers on that replica provide evidence.
-    typical = rng.uniform(2.4, 3.5) if rank == 0 else rng.uniform(8, 10)
-    for n in range(7):
-        end = -8 - 3 * n
-        yield Turn(
-            i,
-            uuid4().hex,
-            end - typical * (rng.uniform(0.8, 1.2) if n else 4),
-            end,
-            close=True,
-        )
-    for outcome in ("failed", "not_sent", "aborted"):
-        yield Turn(i, uuid4().hex, -30, -rng.uniform(0.2, 2), outcome, close=True)
-    for _ in range(capacity):
-        age = rng.uniform(1.3, 1.9)
-        yield Turn(i, uuid4().hex, -age, typical - age)
 
 
 def mixed_burst(i, rng, rank, capacity):
@@ -125,52 +77,6 @@ def mixed_burst(i, rng, rank, capacity):
         until = rng.uniform(0.5, 6.8)
         yield from recurring(
             i, rng, service=rng.uniform(2, 6), gap=gap, offset=gap - until, active=False
-        )
-
-
-def concurrent_turns(i, rng, rank, capacity):
-    # A short sibling finishing first is not a new idle period. A failed
-    # sibling and duplicates do not change the original turn's start time.
-    for _ in range(capacity):
-        sid = uuid4().hex
-        age = rng.uniform(2, 4)
-        left = rng.uniform(0.5, 1.2) if rank == 0 else rng.uniform(5.5, 9)
-        for turn in recurring(
-            i,
-            rng,
-            service=age + left,
-            gap=8,
-            offset=age,
-            active=True,
-            session=sid,
-            repeats=4,
-        ):
-            yield turn
-            yield Turn(i, sid, turn.start + 0.1, turn.start + 0.35, retry=True)
-            yield Turn(
-                i, sid, turn.start + 0.2, turn.start + 0.6, "not_sent", retry=True
-            )
-
-
-def changed_epoch(i, rng, rank, capacity):
-    # A new weight version changes response length. Sessions remain bound.
-    for _ in range(capacity):
-        sid = uuid4().hex
-        for n in range(7):
-            start = -310 + n * 20
-            duration = rng.uniform(9, 11) if rank == 0 else rng.uniform(2, 3)
-            yield Turn(i, sid, start, start + duration)
-        age = rng.uniform(1.2, 2.1)
-        left = rng.uniform(0.7, 1.2) if rank == 0 else rng.uniform(5.6, 9)
-        yield from recurring(
-            i,
-            rng,
-            service=age + left,
-            gap=9,
-            offset=age,
-            active=True,
-            session=sid,
-            repeats=2,
         )
 
 
@@ -211,24 +117,6 @@ def waiting_mix(i, rng, sid, elapsed, until, duration):
 
 def mixed_history(profile, i, rng, rank, capacity):
     """A second traffic regime for each placement objective."""
-    if profile is first_tool_wait:
-        # First waits have no personal samples. Only old, already closed
-        # trajectories have completed an entire tool round trip.
-        gap = rng.uniform(7, 10) if rank == 0 else rng.uniform(1.8, 2.5)
-        for n in range(6):
-            sid = uuid4().hex
-            end = -25 - n * 4
-            yield Turn(i, sid, end - 6, end)
-            yield Turn(i, sid, end + gap, end + gap + 6, close=True)
-    if profile is replica_service:
-        # Several recent short jobs obscure the slower service population.
-        typical = rng.uniform(8.4, 9.0) if rank == 0 else rng.uniform(15, 24)
-        durations = [typical] * 5 + [rng.uniform(1.1, 4) for _ in range(10)]
-        rng.shuffle(durations)
-        for n, duration in enumerate(durations):
-            end = -12 - 2 * n
-            yield Turn(i, uuid4().hex, end - duration, end, close=True)
-
     for _ in range(capacity):
         sid = uuid4().hex
         if profile is tail_interference:
@@ -243,19 +131,9 @@ def mixed_history(profile, i, rng, rank, capacity):
                 yield Turn(i, sid, end - service * rng.uniform(0.998, 1.002), end)
             yield Turn(i, sid, -age, left)
             yield Turn(i, uuid4().hex, -rng.uniform(1, 4), 7)
-        elif profile is first_tool_wait:
-            idle = rng.uniform(0.2, 0.8)
-            yield Turn(i, sid, -idle - 6, -idle)
-            yield Turn(i, sid, gap - idle, gap - idle + 6)
         elif profile is tool_cadence:
             until = rng.uniform(6, 8) if rank == 0 else rng.uniform(0.5, 1.6)
             yield from waiting_mix(i, rng, sid, rng.uniform(3, 8), until, 6)
-        elif profile is remaining_decode:
-            left = rng.uniform(0.7, 1.8) if rank == 0 else rng.uniform(6, 12)
-            yield from active_mix(i, rng, sid, rng.uniform(6, 14), left)
-        elif profile is replica_service:
-            age = rng.uniform(7, 7.6)
-            yield Turn(i, sid, -age, typical - age)
         elif profile is mixed_burst:
             yield from active_mix(i, rng, sid, rng.uniform(5, 12), rng.uniform(0.7, 7))
             yield from waiting_mix(
@@ -266,110 +144,41 @@ def mixed_history(profile, i, rng, rank, capacity):
                 rng.uniform(0.6, 5.5),
                 rng.uniform(1.2, 7),
             )
-        elif profile is concurrent_turns:
-            left = rng.uniform(0.8, 1.7) if rank == 0 else rng.uniform(6, 12)
-            age = rng.uniform(7, 14)
-            yield from active_mix(i, rng, sid, age, left, overlap=True)
-            yield Turn(i, sid, -age + 0.15, -age + 0.6, "not_sent", retry=True)
-        elif profile is changed_epoch:
-            # The old version has the opposite tool mix. The new version's
-            # short decodes may recur several times inside one horizon.
-            for n in range(8):
-                end = -300 + 20 * n
-                yield Turn(i, sid, end - (8 if rank == 0 else 1), end)
-            duration = rng.uniform(1.1, 1.5)
-            gap = rng.uniform(7, 8) if rank == 0 else rng.uniform(0.65, 0.95)
-            until = rng.uniform(0.15, 0.5)
-            yield from history(i, rng, sid, until - gap, [(gap, duration)] * 5)
-            while until < HORIZON:
-                yield Turn(i, sid, until, until + duration)
-                until += duration + gap
         else:
             raise ValueError(profile)
 
 
 def ordered_history(profile, i, rng, rank, capacity):
     """Replay order-sensitive traffic. Timing noise is independent of replica ID."""
-    if profile is replica_service:
-        # A burst of one-off jobs after a long quiet interval. Include some
-        # jobs so short that the active generation has already outlived them.
-        new = rng.uniform(8.2, 9.0) if rank == 0 else rng.uniform(15, 19)
-        old = rng.uniform(15, 19) if rank == 0 else rng.uniform(8.2, 9.0)
-        for end, duration, count in ((-rng.uniform(220, 350), old, 18), (-12, new, 6)):
-            for k in range(count):
-                service = duration if k % 3 else 2
-                yield Turn(i, uuid4().hex, end - k - service, end - k, close=True)
-        for _ in range(capacity):
-            age = rng.uniform(7, 7.6)
-            yield Turn(i, uuid4().hex, -age, new - age)
-        return
     for _ in range(capacity):
         sid = uuid4().hex
-        if profile is remaining_decode:
-            # Same marginal distributions but a different association between
-            # tool latency and the length of its response.
-            age = rng.uniform(4, 9)
-            short, long = age + rng.uniform(0.8, 1.6), age + rng.uniform(6, 11)
-            fast, slow = rng.uniform(1, 2), rng.uniform(7, 10)
-            gap = rng.choice([fast, slow])
-            other = slow if gap == fast else fast
-            service, alt = (short, long) if rank == 0 else (long, short)
-            pairs = [(gap, service), (other, alt)] * 5
-            yield from history(i, rng, sid, -age - gap, pairs)
-            yield Turn(i, sid, -age, service - age)
-        elif profile is concurrent_turns:
-            # A small follower finishes just after its longer sibling.
-            # Individual call times and the duration of a busy interval differ.
-            age = rng.uniform(5, 9)
-            end = -age - rng.uniform(7, 9)
-            left = rng.uniform(1, 1.6) if rank == 0 else rng.uniform(6, 10)
-            service = age + left
-            for _ in range(5):
-                start = end - service * rng.uniform(0.98, 1.02)
-                yield Turn(i, sid, start, end - 0.2, retry=True)
-                yield Turn(i, sid, end - 0.6, end)
-                end = start - rng.uniform(7, 9)
-            yield Turn(i, sid, -age, left - 0.2)
-            yield Turn(i, sid, left - 0.6, left)
+        # Multi-stage workflows revisit the same tools in order. The
+        # multiset of past gaps alone does not reveal the next stage.
+        idle = rng.uniform(0.2, 0.5)
+        soon = rng.uniform(0.9, 1.5)
+        late = rng.uniform(6.5, 9)
+        if profile is tool_cadence:
+            pattern = [late] + [soon] * rng.randint(1, 3)
+            offset = 0 if rank == 0 else rng.randrange(1, len(pattern))
+            duration = 6
+        elif profile is mixed_burst:
+            pattern = [soon, late, rng.uniform(2.5, 4.5)]
+            offset = rng.randrange(len(pattern))
+            duration = rng.uniform(1.4, 3.2)
         else:
-            # Multi-stage workflows revisit the same tools in order. The
-            # multiset of past gaps alone does not reveal the next stage.
-            idle = rng.uniform(0.2, 0.5)
-            soon = rng.uniform(0.9, 1.5)
-            late = rng.uniform(6.5, 9)
-            if profile is tool_cadence:
-                pattern = [late] + [soon] * rng.randint(1, 3)
-                offset = 0 if rank == 0 else rng.randrange(1, len(pattern))
-                duration = 6
-            elif profile is mixed_burst:
-                pattern = [soon, late, rng.uniform(2.5, 4.5)]
-                offset = rng.randrange(len(pattern))
-                duration = rng.uniform(1.4, 3.2)
-            else:
-                raise ValueError(profile)
-            end = -idle
-            for n in range(1, 4 * len(pattern) + 1):
-                start = end - duration * rng.uniform(0.99, 1.01)
-                yield Turn(i, sid, start, end)
-                end = start - pattern[(offset - n) % len(pattern)] * rng.uniform(
-                    0.99, 1.01
-                )
-            end = -idle
-            for n in range(len(pattern) + 1):
-                start = end + pattern[(offset + n) % len(pattern)]
-                if start >= HORIZON:
-                    break
-                end = start + duration
-                yield Turn(i, sid, start, end)
-
-
-ORDERED = (
-    tool_cadence,
-    remaining_decode,
-    replica_service,
-    mixed_burst,
-    concurrent_turns,
-)
+            raise ValueError(profile)
+        end = -idle
+        for n in range(1, 4 * len(pattern) + 1):
+            start = end - duration * rng.uniform(0.99, 1.01)
+            yield Turn(i, sid, start, end)
+            end = start - pattern[(offset - n) % len(pattern)] * rng.uniform(0.99, 1.01)
+        end = -idle
+        for n in range(len(pattern) + 1):
+            start = end + pattern[(offset + n) % len(pattern)]
+            if start >= HORIZON:
+                break
+            end = start + duration
+            yield Turn(i, sid, start, end)
 
 
 async def wave(profile, rng, index, *, mode="basic"):
@@ -378,7 +187,6 @@ async def wave(profile, rng, index, *, mode="basic"):
         BackendRegistry,
         CloseSession,
         Release,
-        SetPoolState,
     )
 
     width = 2 if profile is mixed_burst else 1
@@ -406,8 +214,6 @@ async def wave(profile, rng, index, *, mode="basic"):
         if t.retry
     ]
     events.append((0, 1, -1))
-    if profile is changed_epoch:
-        events.append((-120, 1, -2))
     registry = BackendRegistry()
     now = rng.uniform(1000, 10000)
     origin = now
@@ -424,18 +230,6 @@ async def wave(profile, rng, index, *, mode="basic"):
 
     for when, kind, j in sorted(events):
         now = origin + when
-        if j == -2:
-            for seq, state, version in ((2, "PAUSED", 7), (3, "READY", 8)):
-                await pool.set_state(
-                    identity["pool_id"],
-                    SetPoolState(
-                        run_id=identity["run_id"],
-                        control_seq=seq,
-                        state=state,
-                        weight_version=version,
-                    ),
-                )
-            continue
         if j == -1:
             expect(
                 len(
@@ -536,7 +330,7 @@ def placement_case(profile):
         metrics = {}
         missed = []
         regimes = [("basic", 71681), ("mixed", 85411)]
-        if profile in ORDERED:
+        if profile in (tool_cadence, mixed_burst):
             regimes.append(("ordered", 39149))
         for mode, seed in regimes:
             rng = random.Random(seed)
@@ -565,13 +359,8 @@ PLACEMENT_CASES = tuple(
         placement_case,
         (
             tail_interference,
-            first_tool_wait,
             tool_cadence,
-            remaining_decode,
-            replica_service,
             mixed_burst,
-            concurrent_turns,
-            changed_epoch,
         ),
     )
 )

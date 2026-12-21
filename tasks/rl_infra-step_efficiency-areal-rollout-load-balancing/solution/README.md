@@ -1,6 +1,6 @@
 # AReaL rollout load balancing
 
-[Participant instructions](../instruction.md) · [Correctness checks](../tests/__engine__/routing_cases.py) · [Placement profiles](../tests/__engine__/placement.py) · [Calibration](CALIBRATION.md)
+[Participant instructions](../instruction.md) · [Correctness checks](../tests/__engine__/routing_cases.py) · [Incident replays](../tests/__engine__/incidents.py) · [Placement profiles](../tests/__engine__/placement.py) · [Calibration](CALIBRATION.md)
 
 ## Run with Harbor
 
@@ -21,11 +21,12 @@ their own virtual environment. The participant receives the round-robin starter
 in `/app/submission`, a read-only GPU runner and a round-robin comparison
 runtime. The oracle applies the reference patch and runs the public recipe.
 Harbor transfers the submitted source and public receipt to the verifier.
-The verifier runs eight correctness checks and eight synthetic traffic profiles.
-Each profile scores online decisions at equal normalized load against the next
-five seconds of background work. All profiles include basic and mixed traffic.
-Five also test decisions that depend on event order. Each profile must pass
-every applicable regime. After all 16 pass, the verifier checks that the
+The verifier runs thirteen routing and recovery checks, including real
+loopback HTTP failures, then three online placement profiles. Each profile
+scores decisions at equal normalized load against the next five seconds of
+background work. All profiles include basic and mixed traffic. Tool and
+burst profiles also test decisions that depend on event order. Each profile
+must pass every applicable regime. After all 16 pass, the verifier checks that the
 receipt matches those sources, then runs both the public and held-out GPU loads.
 Each GPU run includes replay and two Megatron/AWEX training updates.
 

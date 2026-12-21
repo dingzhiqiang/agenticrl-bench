@@ -15,9 +15,15 @@ import aiohttp
 from admission import (
     retire_late_acquire,
     reconcile_missing_lease,
-    unconfirmed_cancellation,
     owner_outage_isolation,
     shared_pool_probes,
+)
+from incidents import (
+    generation_transport,
+    history_cleanup,
+    media_errors,
+    resume_health_sweep,
+    stale_control_replies,
 )
 from placement import PLACEMENT_CASES
 from replay import (
@@ -38,6 +44,7 @@ from replay import (
     session_affinity,
     unequal_capacity_balancing,
     weight_update_routing,
+    weight_fence,
 )
 
 
@@ -340,19 +347,28 @@ async def recover_lost_acquire_reply(_):
 
 async def capacity_under_concurrency(classifier):
     await equal_capacity_balancing(classifier)
-    await weighted_replica_selection(classifier)
     await concurrent_weighted_admission(classifier)
 
 
 async def binding_lifecycle(classifier):
-    await session_affinity(classifier)
     await close_during_acquire_retry(classifier)
+    await history_cleanup()
+
+
+async def weight_publication(classifier):
+    await weight_fence(classifier)
     await weight_update_routing(classifier)
 
 
 async def generation_outcomes(classifier):
     await release_rejected_generation(classifier)
     await fence_ambiguous_generation(classifier)
+    for owner, other in (("0", "1"), ("1", "0")):
+        await media_errors(
+            classifier,
+            partial(recovered_request, owner, other),
+            partial(uncertain_turn, owner, other),
+        )
 
 
 async def metadata_retries(classifier):
@@ -368,13 +384,18 @@ async def cancel_without_reply(classifier):
 
 CASES = (
     capacity_under_concurrency,
+    weighted_replica_selection,
+    session_affinity,
     binding_lifecycle,
-    generation_outcomes,
     metadata_retries,
     cancel_without_reply,
-    unconfirmed_cancellation,
+    generation_transport,
+    generation_outcomes,
     owner_outage_isolation,
     shared_pool_probes,
+    weight_publication,
+    resume_health_sweep,
+    stale_control_replies,
     *PLACEMENT_CASES,
 )
 
