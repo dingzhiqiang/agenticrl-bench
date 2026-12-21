@@ -1,0 +1,125 @@
+"""Hold a real sender's first lease across the first Megatron weight update."""
+
+import asyncio
+import json
+import os
+import time
+from pathlib import Path
+
+import aiohttp
+
+from areal.api.io_struct import ModelRequest
+from areal.api.workflow_api import RolloutWorkflow
+from areal.v2.inference_service.router.client import backend_session
+
+
+def wait_for_file(path, seconds=90):
+    deadline = time.monotonic() + seconds
+    while not path.is_file():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out waiting for {path.name}")
+        time.sleep(0.025)
+
+
+class WeightProbeWorkflow(RolloutWorkflow):
+    async def arun_episode(self, engine, data):
+        from areal.api.cli_args import GenerationHyperparameters
+
+        async with backend_session(engine, data["session"], close=False):
+            req = ModelRequest(
+                input_ids=data["prompt"],
+                gconfig=GenerationHyperparameters(n_samples=1, max_new_tokens=4),
+            )
+            response = await engine.agenerate(req)
+        path = Path(data["output"])
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(
+                {
+                    "tokens": response.output_tokens,
+                    "versions": response.output_versions,
+                }
+            )
+        )
+        temporary.replace(path)
+        return None
+
+
+def install_probe(trainer, output, tokenizer):
+    rollout = trainer.rollout
+    pause = rollout.pause
+    resume = rollout.resume
+    result = output / "probe-result.json"
+
+    def pause_after_probe():
+        rollout.pause = pause
+        worker, rank = rollout._choose_worker()
+        rollout.scheduler.call_engine(
+            worker_id=worker.id,
+            engine_name=rollout._engine_name(rank),
+            method="submit",
+            workflow="weight_probe.WeightProbeWorkflow",
+            task_id=-(os.getpid() + 1),
+            group_size=1,
+            data={
+                "session": os.environ["BENCH_PROBE_SESSION"],
+                "prompt": tokenizer.encode("Calculate 628 plus 41."),
+                "output": str(result),
+            },
+        )
+        wait_for_file(output / "probe-held")
+        pause()
+        (output / "sender-paused").touch()
+
+        def resume_and_wait():
+            rollout.resume = resume
+            resume()
+            wait_for_file(result)
+
+        rollout.resume = resume_and_wait
+
+    rollout.pause = pause_after_probe
+
+
+class ProbeRelay:
+    """Relay the probe's generation to the actual address selected by the Router."""
+
+    def __init__(self, output, port):
+        self.output = output
+        self.port = port
+        self.session = os.environ["BENCH_PROBE_SESSION"]
+        self.leases = {}
+
+    async def lease(self, req, response):
+        if req.get("session_id") != self.session:
+            return response
+        lease_id = response["lease_id"]
+        version = response["weight_version"]
+        self.leases[lease_id] = response.copy()
+        if version == 0:
+            (self.output / "probe-held").touch()
+            await asyncio.to_thread(wait_for_file, self.output / "sender-paused")
+        return dict(
+            response, backend_addr=f"http://127.0.0.1:{self.port}/bench/{lease_id}"
+        )
+
+    async def generate(self, lease_id, request):
+        from starlette.responses import Response
+
+        lease = self.leases[lease_id]
+        entry = dict(
+            lease=lease_id, version=lease["weight_version"], backend=lease["backend_id"]
+        )
+        # Record attempts before forwarding, including ones that error on SGLang.
+        with (self.output / "probe-generations.jsonl").open("a") as f:
+            f.write(json.dumps(entry) + "\n")
+        async with aiohttp.ClientSession() as http:
+            async with http.post(
+                lease["backend_addr"].rstrip("/") + "/generate",
+                json=await request.json(),
+            ) as reply:
+                return Response(
+                    await reply.read(),
+                    status_code=reply.status,
+                    media_type="application/json",
+                )
