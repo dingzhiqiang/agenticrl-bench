@@ -51,6 +51,12 @@ class GenerationRejectedError(Exception):
     """A backend adapter confirmed rejection before scheduling generation."""
 
 
+class GenerationConnectionError(GenerationRejectedError):
+    """No request reached the generation backend."""
+
+    code = "generation_connection_failed"
+
+
 class RouteClient:
     """One sender's fence; HTTP sessions are supplied by its execution loop.
 

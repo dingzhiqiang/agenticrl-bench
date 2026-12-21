@@ -1,190 +1,154 @@
-# AReaL rollout load balancing · 1.7
+# AReaL rollout load balancing · 1.9
 
-The [task](../instruction.md) asks for one working Router. Each CPU check
-exercises a separate behavior of that implementation. A participant can
-pass a check without identifying the historical bug or reproducing a
-particular patch.
+[Task](../instruction.md) · [API contract](../environment/lease-contract.md) · [Runner](README.md)
 
-## First attempts
+## Independent attempts
 
-Three independent GPT-6.3 Astra max sessions received the same instructions,
-[lease contract](../environment/lease-contract.md) and starter. Each worked
-in a separate directory without the verifier, reference, prior solutions
-or feedback from the other attempts. We froze the participant files, tests
-and reference before starting. We ran the public GPU recipe for each
-submission on a separate pair of devices after submission. The sessions
-had CPU access during development.
+We froze the starter, task, API contract, reference and verifier before
+starting three GPT-6.3 Astra max sessions. Each received its own copy of
+the same files, CPU tools and no prior attempts, reference or hidden
+checks. Participants could write their own tests. The evaluator ran the
+two-GPU recipe on the submitted code after each session ended. No
+participant received feedback or changed their submission after grading.
 
-| Attempt | Routing and recovery / 13 | Placement / 3 | CPU / 16 | Missed checks | Score / 1 | Reward |
-| --- | ---: | ---: | ---: | --- | ---: | ---: |
-| A | 13 | 3 | 16 | None | 1.0000 | 1 |
-| B | 13 | 3 | 16 | None | 1.0000 | 1 |
-| C | 13 | 3 | 16 | None | 1.0000 | 1 |
+| Attempt | Routing / 11 | Integration / 2 | Placement / 3 | CPU / 16 | Missed CPU cases | Verifier GPU / 2 | Score | Reward |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| Reference | 11 | 2 | 3 | 16 | None | 2 | 1.0000 | 1 |
+| A | 10 | 1 | 0 | 11 | 2, 12, 14, 15, 16 | 0 | 0.6111 | 0 |
+| B | 9 | 1 | 2 | 12 | 2, 4, 12, 15 | 0 | 0.6667 | 0 |
+| C | 10 | 1 | 2 | 13 | 8, 12, 15 | 0 | 0.7222 | 0 |
 
-The CPU passes reproduced in two independent runs per submission. All
-three solved the same sixteen checks. The lowest margin occurred on the
-basic burst replay. A saved 93.87% of the avoidable overlap there, B saved
-79.88% and C saved 84.53%. Two extra seeds also passed for all three.
-The CPU suite did not separate the fresh submissions.
+RewardKit 0.2.3 reports the CPU fraction as `partial`. The diagnostic
+`score` counts passes out of 18. Binary `reward` requires all 16 CPU
+checks, a successful matching public receipt and independent verifier
+runs of both GPU workloads. Unrun verifier checks count as zero.
+A separate GPU diagnostic cannot override a CPU failure.
 
-We separately checked two limitations after submissions were frozen.
+The starter passed 0/16. All three attempts passed SDK delivery. The
+frozen grader rejected all three for cleaning up additional shards
+belonging to failed episodes. It also omitted the outage scope in a
+simulated Router reply in case 2 and required an immediate retry within
+a shared one-second probe interval in case 8. These results describe
+the frozen run. Treat the affected cases as potential grading errors.
+The scores overstate the task's difficulty.
 
-- In a previously polled pool, only two replicas were healthy before a
-  training pause. We resumed with eight available and sent 32 requests
-  before the poller could wake up. A, B and the reference admitted 16 on
-  each of the two previously healthy replicas. C waited for fresh reports.
-  Once the sweep completed, all four evenly split a new wave. Case 12 in
-  this version starts checking after the poller asks for targets.
-- We replayed the five additional placement profiles from 1.6. A passed
-  two and B and C passed one each. All three missed first tool waits,
-  changing replica service times and shifts after weight updates. The
-  reference passed all five. These probes were outside the frozen 1.7
-  rubric and do not change any score.
+All three attempts missed case 15. In the first-tool-wait scenario with
+mixed traffic, their decisions saved 4.43% of the avoidable overlap.
+The minimum is 60% in every regime. See the test correction and separate
+rescore in version 1.9.1 before interpreting the results.
 
-The tests exercise Router behavior. They do not test the workflow
-executor's treatment of failed episodes or the HTTP retry instructions
-returned to a caller by an OpenAI-compatible proxy.
+## Reproducing the two integration failures
 
-RewardKit reports `partial` as the CPU fraction and `score` as passes out
-of 18 including the two verifier GPU workloads. A missing verifier pass
-counts as zero. The binary `reward` requires all 18 checks and a matching
-successful public receipt. A separate GPU experiment cannot compensate for
-a CPU failure. These are local measurements.
+The [integration checks](../tests/__engine__/boundaries.py) import the
+submitted production modules. The [CPU fixtures](../environment/cpu_support.py)
+supply lightweight dependencies for training, RPC and session storage.
+The same Python sources are copied into the actual runtime for GPU runs.
+The GPU recipe exercises the training workflow. SDK errors are injected
+in the CPU tests.
 
-## What each CPU check exercises
+- **Workflow isolation.** Execute concurrent successful and failed tasks
+  through the executor, both before rollout returns and after remote data
+  already exists. Verify the task result, trainer-visible failure, accepted
+  and rejected counts and the exact set of shard IDs passed to cleanup.
+  The executor immediately before [AReaL #2073](https://github.com/areal-project/AReaL/pull/2073)
+  treated a cancelled admission as a workflow contract failure. With the
+  change from `8a19f7d39`, only confirmed local failures lost their own
+  episodes. Uncertain execution and pool-wide failures still propagated.
+- **SDK delivery.** Use the real asynchronous OpenAI 2.33.0 client
+  with two retries against the submitted FastAPI app via HTTPX ASGI
+  transport. Inject a connection refusal at the generation boundary.
+  Count HTTP requests and model calls separately. Validate ordinary and
+  streaming errors, successful responses, context overflow, invalid tool
+  calls and session disposition. The proxy before
+  [AReaL #2075](https://github.com/areal-project/AReaL/pull/2075)
+  received three HTTP requests and invoked the model three times.
+  `dc84cdcc3` passed both modes. Fixing only the ordinary response left
+  the stream reporting a generic server error. Fixing only streaming
+  still allowed repeated calls.
 
-The implementation lives in [routing_cases.py](../tests/__engine__/routing_cases.py),
-[admission.py](../tests/__engine__/admission.py),
-[incidents.py](../tests/__engine__/incidents.py) and
-[replay.py](../tests/__engine__/replay.py). The final three checks use
-[placement.py](../tests/__engine__/placement.py).
+The comparisons used the historical module files with a compatible Router
+and CPU fixtures. For the historical proxy only, the fixtures also supply
+the unrelated tracing and timeout interfaces used at that revision.
+Neither upstream checkout was graded as a whole.
 
-| # | Check | Observable behavior |
+## CPU coverage
+
+[Case definitions](../tests/__engine__/routing_cases.py) · [Outage tests](../tests/__engine__/admission.py) · [Incidents](../tests/__engine__/incidents.py) · [Placement](../tests/__engine__/placement.py)
+
+| # | Case | What is measured |
 | --- | --- | --- |
-| 1 | `capacity_under_concurrency` | Concurrent arrivals see prior reservations. Concurrent retries of one request consume one slot. |
-| 2 | `weighted_replica_selection` | Find the minimum outstanding count divided by capacity across healthy replicas, including pools larger than two. |
-| 3 | `session_affinity` | A tool wait frees capacity. The next turn returns to its original replica even when another replica is idle. |
-| 4 | `binding_lifecycle` | Race close with a retry. Recover the live lease, drain once and reclaim completed IDs after 96 turns. |
-| 5 | `metadata_retries` | Lose a grant or release reply. Recover over an independent connection without replaying generation. Fence unresolved releases. |
-| 6 | `cancel_without_reply` | Retire a request before a late grant arrives. Authenticate cancellation, bound retries and preserve concurrent turns. |
-| 7 | `generation_transport` | Refuse the initial TCP connection, disconnect after receiving a POST, redirect it or time it out. Only a proven pre-send failure frees capacity on error. |
-| 8 | `generation_outcomes` | Reuse capacity after a confirmed context or media rejection. Keep ambiguous executions outstanding on their owner, including near matches and identical bodies with status 500. |
-| 9 | `owner_outage_isolation` | Keep other owners serving. Share one deadline across successive waiters, then give a new outage a full budget after a successful acquire. |
-| 10 | `shared_pool_probes` | Limit probes from 49 waiters during a pool outage. Recover even when an old grant arrives late. |
-| 11 | `weight_publication` | Drain leases before publication. Return a delayed grant as `not_sent`, ignore old health reports and generate once on new weights. |
-| 12 | `resume_health_sweep` | After polling starts, wait for all eight replicas to report in this READY phase. Count negative reports, ignore stale and duplicate ones, and keep pools separate. |
-| 13 | `stale_control_replies` | Fence an unconfirmed cancellation without affecting a replacement run. Reject the effect of an old 503 delivered after admission reopens. |
-| 14 | `tail_interference` | At equal load, distinguish long generations about to finish from ones that will keep running. |
-| 15 | `tool_cadence` | Predict returning sessions from observed tool waits and recurring sequences. |
-| 16 | `mixed_burst` | Place two arrivals among eight unequal replicas while long decodes and returning sessions compete. |
+| 1 | `capacity_under_concurrency` | Healthy minimum across equal and unequal capacities. A retry reserves once. |
+| 2 | `session_affinity` | Preserve the owner across tool waits, competing arrivals and a temporary outage. |
+| 3 | `binding_lifecycle` | Close while a lease is live. Release once and reclaim completed request and lease IDs. |
+| 4 | `metadata_retries` | Recover lost replies, handle stale release acknowledgements and fence unresolved work. |
+| 5 | `cancel_without_reply` | Reconcile an unsent request despite delay, reordering, malformed replies or lost connectivity. Check authentication and sibling leases. |
+| 6 | `generation_transport` | Use real loopback sockets for initial refusal, post-send disconnect, timeout, redirect and success. |
+| 7 | `generation_outcomes` | Confirm text, image and video rejections. Keep ambiguous work reserved, including near matches and 5xx responses. |
+| 8 | `owner_outage_isolation` | Scope deadlines across waiters and reset them after recovery of the affected owner. |
+| 9 | `shared_pool_probes` | Limit probes with 49 waiters, including late grants and partial recovery. |
+| 10 | `weight_publication` | Drain old weights, preserve live owners, reconcile stale cancellations and reject the effect of old control replies. |
+| 11 | `resume_health_sweep` | Admit no new work against stale reports, including the 32 arrivals before the poller wakes. |
+| 12 | `workflow_isolation` | Reject only affected episodes. Reclaim their partial data and keep healthy siblings. |
+| 13 | `proxy_delivery` | Preserve SDK errors without replay or accidental training completions. |
+| 14 | `long_decodes` | Estimate remaining generation time and adapt after publication. |
+| 15 | `returning_sessions` | Account for first waits, recurring tools and overlapping turns. |
+| 16 | `replica_selection` | Estimate work on heterogeneous replicas and place bursts of sessions. |
 
-For cases 14–16, each regime must save at least 60% of the avoidable
-five-second overlap relative to uniform choice. Each regime has 48 waves.
-All three profiles use basic and mixed traffic. Tool and burst profiles also
-use ordered histories. An independent integration over event intervals and
-enumeration of candidate choices verified all 384 waves. The reference
-saved at least 98.19% of the gap in each regime. Two additional seeds
-produced a minimum gain of 95.56%. This ratio measures the
-synthetic workload only.
+The three placement checks cover eight traffic patterns and 21 regimes,
+each with 48 waves. Decisions must save at least 60% of the avoidable
+five-second overlap in each regime. An independent integration of
+background work and enumeration of possible choices checked all 1,008
+waves. This metric does not measure GPU speedup.
 
-## Regression evidence
+## Historical snapshots
 
-We replayed historical components with the remaining code held fixed within
-each comparison. The earlier task versions had no separate generation
-transport module. We supplied the new starter transport for those snapshots.
+The three 1.7 submissions passed all 16 CPU cases on their original task.
+We added the unmodified starting executor and proxy to each saved
+submission to test the new requirements. A and B passed 10/16. C passed
+11/16. All three missed cases 12–16. A and B also admitted work before
+the new health sweep. These are retrospective comparisons.
 
-| Component | Failing behavior reproduced | Effect of the fix |
-| --- | --- | --- |
-| Router client, AReaL [#2073](https://github.com/areal-project/AReaL/pull/2073) | The client from `28584fd78` failed 9, 10 and 13. After `8a19f7d39` only 9 of those three still failed. | Resetting the outage deadline on success in `8a960cf20` passed all three. The totals were 7, 9 and 10 out of 16 respectively. |
-| Generation request, [#2075](https://github.com/areal-project/AReaL/pull/2075) | The request block before `dc84cdcc3` fenced the pool when no connection was established. | The updated block passed case 7, including the redirect and post-send failures. |
-| SGLang rejection classification, [#2071](https://github.com/areal-project/AReaL/pull/2071), [#2144](https://github.com/areal-project/AReaL/pull/2144), [#2171](https://github.com/areal-project/AReaL/pull/2171) | Successive classifiers missed a placeholder mismatch, an image limit or a missing video input. | Replaying the extracted methods through the Router passed case 8 once all three were handled. |
-| First health sweep after training | Early positive replies attracted the next wave while other workers were still reporting. | The 1.6 reference failed case 12. The 1.7 reference served the first wave across all healthy reporters. |
+## Local two-GPU results
 
-The HTTP test uses loopback sockets and checks requests received by the
-server. The media test replays structured response bodies through the
-classifier and checks the effect on the live lease count and next admission.
-The first-sweep scenario reproduces the order of events with a controlled
-registry. These comparisons isolate components, so the totals describe
-task snapshots rather than full historical training builds.
+| Attempt and workload | Traffic | Short P95 (s) | Short tokens/s | SM gap (pp) | Training checks |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Reference, public | Skew | 9.00 → 8.54 | 170.7 → 180.1 | 1.92 → 1.62 | 14/14 |
+| Reference, public | Uniform | 4.17 → 4.15 | 368.7 → 370.6 | 0.03 → 0.00 | 14/14 |
+| Reference, public rerun | Skew | 9.17 → 8.60 | 167.8 → 179.3 | 1.90 → 1.62 | 14/14 |
+| Reference, public rerun | Uniform | 4.21 → 4.22 | 365.3 → 363.8 | 0.03 → 0.08 | 14/14 |
+| Reference, held-out | Skew | 8.81 → 8.20 | 142.2 → 152.4 | 2.19 → 1.80 | 14/14 |
+| Reference, held-out | Uniform | 3.74 → 3.74 | 334.0 → 334.0 | 0.30 → 0.29 | 14/14 |
+| A, public | Skew | 9.08 → 8.59 | 169.7 → 179.8 | 1.95 → 1.57 | 14/14 |
+| A, public | Uniform | 4.22 → 4.20 | 365.4 → 365.9 | 0.02 → 0.03 | 14/14 |
+| A, held-out diagnostic | Skew | 8.78 → 7.65 | 142.9 → 163.4 | 2.19 → 1.50 | 14/14 |
+| A, held-out diagnostic | Uniform | 3.78 → 3.74 | 332.4 → 336.1 | 0.37 → 0.11 | 14/14 |
+| B, public | Skew | 9.11 → 8.47 | 169.8 → 181.6 | 1.96 → 1.64 | 14/14 |
+| B, public | Uniform | 4.22 → 4.18 | 366.4 → 368.5 | 0.01 → 0.10 | 14/14 |
+| B, held-out diagnostic | Skew | 8.80 → 7.66 | 142.2 → 163.4 | 2.14 → 1.58 | 14/14 |
+| B, held-out diagnostic | Uniform | 3.76 → 3.68 | 332.3 → 340.2 | 0.38 → 0.12 | 14/14 |
+| C, public | Skew | 9.10 → 8.62 | 169.0 → 179.1 | 1.91 → 1.55 | 14/14 |
+| C, public | Uniform | 4.30 → 4.23 | 358.9 → 363.7 | 0.17 → 0.13 | 14/14 |
+| C, held-out diagnostic | Skew | 8.64 → 7.51 | 145.9 → 167.3 | 2.25 → 1.58 | 14/14 |
+| C, held-out diagnostic | Uniform | 3.78 → 3.71 | 336.0 → 337.4 | 0.34 → 0.04 | 14/14 |
 
-## Earlier solutions on the frozen tests
+Each row compares round robin with affinity against the submission on
+the same device pair. We used Qwen3-0.6B BF16, two SGLang replicas and
+two colocated Megatron DP2 training updates via AWEX. The SM gap is the
+absolute difference in average NVML GPM SM utilization in percentage
+points. Compare each run with its own baseline. Several experiments
+shared a host on separate device pairs.
 
-| Snapshot | Routing and recovery / 13 | Placement / 3 | CPU / 16 |
-| --- | ---: | ---: | ---: |
-| Starter | 0 | 0 | 0 |
-| Round robin with session affinity | 1 | 0 | 1 |
-| Earlier GPT-6.2 Sol high | 5 | 0 | 5 |
-| GPT-6.3 Astra max from 1.2 | 5 | 0 | 5 |
-| GPT-6.3 Astra max from 1.3, two attempts | 9 each | 0 each | 9 each |
-| GPT-6.3 Astra max from 1.4 | 10 | 1 | 11 |
-| GPT-6.3 Astra max from 1.5 | 10 | 0 | 10 |
-| GPT-6.3 Astra max from 1.6 | 10 | 2 | 12 |
-| 1.6 reference | 10 | 3 | 13 |
-| 1.7 reference | 13 | 3 | 16 |
+All three submissions passed both public and separate held-out runs
+on this host. Each routed new sessions and their follow-ups to the
+other replica in both mirrored trials and passed the 14 training checks.
+The short-session P95 under skew fell 5.3–7.0% on public traffic and
+12.9–13.1% on the separate held-out diagnostics. On uniform traffic
+the changes were smaller. These are single paired measurements. No
+minimum GPU speedup or SM difference is required. The quantitative
+placement gate uses the 21 CPU regimes described above.
 
-Earlier attempts informed test design. The first-attempt results above
-use new sessions. To reproduce a single check from the task root, install
-the CPU requirements with Python 3.12 and set `SUBMISSION` to the directory
-containing `areal/`.
-
-```bash
-python tests/__engine__/routing_cases.py --case generation_transport "$SUBMISSION"
-python tests/__engine__/grade.py --cpu-only "$SUBMISSION"
-```
-
-## Local two-GPU measurements
-
-Each row compares round robin with affinity to the submitted Router on
-the same two GPUs. Each GPU runs one Qwen3-0.6B BF16 SGLang replica. The
-SM gap is the absolute difference in mean NVML GPM `SM_UTIL` between the
-devices. Compare each submission with its own baseline. The grader checks
-which replica served each turn and how training progressed. It reports
-timings without a fixed speedup requirement.
-
-| Submission and run | Traffic | Short P95 (s) | Short tokens/s | SM utilization gap (pp) |
-| --- | --- | ---: | ---: | ---: |
-| Reference, public | Skew | 9.30 → 8.81 | 165.1 → 174.6 | 1.89 → 1.52 |
-| Reference, public | Uniform | 4.36 → 4.42 | 352.3 → 351.9 | 0.10 → 0.10 |
-| Reference, public rerun | Skew | 9.31 → 8.63 | 166.3 → 178.9 | 1.89 → 1.43 |
-| Reference, public rerun | Uniform | 4.29 → 4.27 | 358.8 → 360.6 | 0.09 → 0.07 |
-| Reference, held-out | Skew | 8.41 → 7.82 | 149.6 → 159.9 | 2.32 → 2.02 |
-| Reference, held-out | Uniform | 3.69 → 3.70 | 340.6 → 337.1 | 0.24 → 0.22 |
-| A, public | Skew | 9.04 → 8.48 | 170.0 → 181.1 | 1.96 → 1.62 |
-| A, public | Uniform | 4.24 → 4.37 | 362.3 → 357.2 | 0.01 → 0.01 |
-| A, public rerun | Skew | 9.08 → 8.62 | 169.4 → 178.4 | 1.91 → 1.64 |
-| A, public rerun | Uniform | 4.32 → 4.32 | 356.9 → 355.4 | 0.08 → 0.05 |
-| A, held-out | Skew | 8.93 → 7.71 | 141.7 → 162.5 | 2.18 → 1.48 |
-| A, held-out | Uniform | 3.77 → 3.76 | 332.8 → 332.4 | 0.24 → 0.25 |
-| B, public | Skew | 9.39 → 8.90 | 164.7 → 173.6 | 1.91 → 1.52 |
-| B, public | Uniform | 4.29 → 4.25 | 360.6 → 361.2 | 0.03 → 0.02 |
-| B, public rerun | Skew | 9.32 → 8.71 | 167.0 → 177.1 | 1.98 → 1.58 |
-| B, public rerun | Uniform | 4.22 → 4.22 | 365.5 → 365.7 | 0.06 → 0.07 |
-| B, held-out | Skew | 8.54 → 7.97 | 147.4 → 157.3 | 2.19 → 2.01 |
-| B, held-out | Uniform | 3.71 → 3.60 | 339.9 → 346.9 | 0.27 → 0.26 |
-| C, public | Skew | 9.08 → 8.51 | 169.3 → 180.8 | 1.90 → 1.59 |
-| C, public | Uniform | 4.28 → 4.24 | 360.2 → 363.6 | 0.05 → 0.01 |
-| C, public rerun | Skew | 9.11 → 8.54 | 169.4 → 179.9 | 1.94 → 1.60 |
-| C, public rerun | Uniform | 4.18 → 4.17 | 367.8 → 368.9 | 0.02 → 0.01 |
-| C, held-out | Skew | 8.41 → 7.44 | 148.4 → 168.1 | 2.28 → 1.63 |
-| C, held-out | Uniform | 3.61 → 3.61 | 346.8 → 346.9 | 0.38 → 0.32 |
-
-The reference completed the public recipe and both independent verifier
-workloads. Each run used a fresh output directory. Both mirrored probes
-stayed on the less busy GPU for the second turn. All 14 training checks
-passed, including the delayed grant, single generation under updated
-weights, two Megatron updates and both AWEX readers receiving both versions.
-
-All three submissions also passed both independent workloads. Across
-the reference and three attempts, 12 distinct GPU runs each passed the
-14 training checks. Restoring the four public bundles reproduced every
-submitted Python source hash. Pairing B's submission with A's public
-receipt prevented GPU grading. The local test used the task's test.sh
-and RewardKit 0.2.3, forwarding the GPU commands to a single host via Ray.
-The available GPU pairs shared this host during some runs. Short-session
-P95 improved under skew. Uniform traffic occasionally regressed.
-
-The local devices reported NVIDIA L20D with compute capability 10.3.
-The local stack used PyTorch 2.13.0+cu130 and SGLang 0.5.20 with compatibility
-changes confined to the AWEX adapter and plugin. The committed image targets
-SGLang 0.5.10.post1 on H100. These measurements do not establish an H100
-Harbor or leaderboard result.
+The local environment reported NVIDIA L20D with compute capability 10.3,
+PyTorch 2.13.0+cu130 and SGLang 0.5.20. Its compatibility changes affect
+the AWEX adapter and plugin. We used the task's test.sh with a Ray
+launcher forwarding the GPU commands. The pinned SGLang 0.5.10.post1
+H100 environment has not been verified end to end with Harbor.

@@ -4,6 +4,8 @@ The starter, the reference routing patch and the comparison runtime archive deri
 from AReaL, commit e37eed3313f26c35b481865ac814374e05c17955.
 The routing patch also incorporates the Router changes from AReaL commit
 a6fc45e3346328cbfdbd55de9d9018fca367b02d (PR #2073).
+The workflow isolation and OpenAI proxy changes adapt the behavior of
+AReaL commits 8a19f7d39 (#2073) and dc84cdcc3 (#2075).
 The transport and rejection rules adapt the behavior of AReaL changes
 dc84cdcc3 (#2075), c7966c422 (#2071), c799c740c (#2144) and 81a7fede4 (#2171).
 https://github.com/areal-project/AReaL

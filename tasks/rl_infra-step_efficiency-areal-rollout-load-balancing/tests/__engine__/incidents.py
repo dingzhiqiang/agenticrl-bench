@@ -288,6 +288,10 @@ async def resume_health_sweep(_):
     await phase(other, 1, "READY", 7)
     for seq in (1, 3):
         if seq == 3:
+            # The old health snapshot favors two early reporters. During
+            # training all eight recover while the poller is sleeping.
+            for i in range(8):
+                await probe(identity, i, 1, i < 2)
             await phase(identity, 2, "PAUSED", 7)
             expect(
                 not any(
@@ -297,6 +301,12 @@ async def resume_health_sweep(_):
             )
             await phase(identity, 3, "READY", 8)
             await phase(other, 3, "READY", 7)
+            # No health_targets() call yet. No grant can use the old set.
+            await asyncio.gather(*(blocked() for _ in range(32)))
+            expect(
+                (await pool.snapshot(**identity))["outstanding"] == 0,
+                "Early arrivals leaked leases between READY and the first poll",
+            )
         targets = await pool.health_targets()
         expect(
             sum(t[0] == identity["pool_id"] and t[4] == seq for t in targets) == 8,

@@ -18,6 +18,7 @@ from admission import (
     owner_outage_isolation,
     shared_pool_probes,
 )
+from boundaries import workflow_isolation, proxy_delivery
 from incidents import (
     generation_transport,
     history_cleanup,
@@ -44,7 +45,6 @@ from replay import (
     session_affinity,
     unequal_capacity_balancing,
     weight_update_routing,
-    weight_fence,
 )
 
 
@@ -346,6 +346,7 @@ async def recover_lost_acquire_reply(_):
 
 
 async def capacity_under_concurrency(classifier):
+    await weighted_replica_selection(classifier)
     await equal_capacity_balancing(classifier)
     await concurrent_weighted_admission(classifier)
 
@@ -356,8 +357,8 @@ async def binding_lifecycle(classifier):
 
 
 async def weight_publication(classifier):
-    await weight_fence(classifier)
     await weight_update_routing(classifier)
+    await stale_control_replies(classifier)
 
 
 async def generation_outcomes(classifier):
@@ -384,7 +385,6 @@ async def cancel_without_reply(classifier):
 
 CASES = (
     capacity_under_concurrency,
-    weighted_replica_selection,
     session_affinity,
     binding_lifecycle,
     metadata_retries,
@@ -395,7 +395,8 @@ CASES = (
     shared_pool_probes,
     weight_publication,
     resume_health_sweep,
-    stale_control_replies,
+    workflow_isolation,
+    proxy_delivery,
     *PLACEMENT_CASES,
 )
 

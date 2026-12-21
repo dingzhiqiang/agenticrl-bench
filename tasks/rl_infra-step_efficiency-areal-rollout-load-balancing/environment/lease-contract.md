@@ -1,122 +1,85 @@
-# Generation leases and outage recovery
+# External service contracts
 
-An outstanding lease reserves one generation on one replica. It remains part of
-that replica's load until its release is confirmed. Implement the recovery
-rules below alongside backend selection. Keep the existing single-turn and
-weight-update behavior in the table.
+The starter is a partial implementation. Existing clients, inference
+backends and trainers rely on the following observable behavior.
 
-## When no usable lease reply arrives
+## Router API
 
-Use one request ID across transport retries and bound a metadata operation,
-including retries, by `metadata_timeout`. A timeout or a malformed success
-reply can leave a reservation whose lease ID the sender never learned.
-Before any generation has been sent, reconcile it over an independent
-connection using `POST /routing/cancel_acquire` with the original pool, run,
-request and session IDs. Use the Router's existing admin authentication,
-status codes and error format. Never cancel a generation that may have started.
+- `/route` identifies a generation by pool, run, request and optional
+  session. A retry of an active request returns the same lease, including
+  during pause or close. A conflicting identity gets `REQUEST_CONFLICT`.
+  A released or cancelled request gets `REQUEST_FINISHED`. A release is
+  idempotent. Closing a session rejects later turns with `SESSION_CLOSED`
+  and preserves active work. Completed lease IDs have no lifetime after
+  release. Completed request IDs live until session close, or until pool
+  close for sessionless calls. Closed session IDs live until pool close.
+- `POST /routing/cancel_acquire` accepts the original identity with Router
+  admin authentication. It retires an unsent request even if it arrives
+  before the original route or during a pause. Other leases are independent.
+  A stale run has no authority over the current run.
+- Metadata writes are confirmed by HTTP 200 with `{"status":"ok"}`.
+  Cancellation and release must remain possible independently of the failed
+  route or generation connection. The budget for a metadata operation, including retries, is
+  `metadata_timeout`. A failed connection must not prevent reconciliation
+  through a working connection. Generation must not start without a valid
+  grant. This includes missing, malformed and delayed replies.
+- Unavailability is HTTP 503 with `detail.code=UNAVAILABLE` and
+  `detail.retry_key` equal to `backend:<id>` for a bound owner when others
+  are healthy, or `pool` for a pool outage. The control timeout is per
+  continuous outage and scope across callers of one RouteClient. Only
+  successful recovery of that scope or a new control epoch resets it.
+  During an outage allow one retry probe per second per scope, with an
+  earlier check at the deadline. A pool outage covers fresh arrivals too.
+  A late response predating the outage cannot establish pool recovery.
+  Later calls can discover recovery even after an owner timeout.
 
-- Retire that request atomically, even if the original route arrives later.
-  Free only its own reservation, at most once. Preserve other live requests,
-  including concurrent turns of the same session. Retrying that route returns
-  `REQUEST_FINISHED`. A different session claiming the same request ID gets
-  `REQUEST_CONFLICT`. A stale run cannot change the current pool. The operation
-  also works while admissions are paused.
-- A repeated cancellation is safe. On HTTP 200 with `{"status":"ok"}`,
-  report `ACQUIRE_CANCELLED` to the caller and keep the pool usable. A
-  structured `STALE_RUN` must propagate without failing the new run.
-  If confirmation is still missing after bounded retries, report
-  `METADATA_UNCERTAIN` and fail the pool. Only an explicit success confirms
-  a metadata update, including release.
+## Generations and weights
 
-## When replicas are unavailable
+A lease counts toward load until confirmed release. Keep the
+`generation_response(session, method, url, **kwargs)` context manager
+compatible with aiohttp. A failed initial connection is a
+`GenerationConnectionError`. Redirects are not authorized. A dispatched
+request without a reliable outcome must be treated as possibly running.
 
-Return HTTP 503 with `detail.code=UNAVAILABLE` and `detail.retry_key`.
-Use `backend:<backend_id>` for an unavailable owner while another replica is
-healthy, and `pool` when all are unhealthy. Keep the session on its owner.
-
-All calls sharing a RouteClient share one `control_timeout` per continuous
-outage and scope, even when a waiting caller is cancelled or replaced.
-During a known pool outage, fresh calls join the wait. Limit retries for
-the same outage to one probe per second, allowing an earlier check at the
-deadline. Only a probe for the current pool outage can reopen that pool.
-After recovery, let all waiting calls proceed. Each still needs its own
-lease. Other healthy replicas must continue serving during an owner-only
-outage.
-
-After an owner timeout, a new call must be able to discover recovery.
-It may wait for a probe. Do not reject it solely on a previous timeout.
-On timeout report `CONTROL_TIMEOUT` with the affected `retry_key` on the
-RoutingError. Fail the pool only for a pool-wide timeout. A successful
-acquisition on the affected backend resets its budget, including a success
-by a different caller. Success elsewhere cannot reset it. A new sender
-control epoch clears old outage state. Ignore late failures from an older
-epoch when accounting for the current one.
-
-## Opening a pool after training
-
-The registry also runs without a background poller. In that mode registration
-and manual `update_health` calls are authoritative. In polling mode the
-first call to `health_targets()` in each READY phase starts a health sweep.
-Until every registered replica for that pool has reported its current
-`control_seq`, refuse new leases with `UNAVAILABLE` and retry key `pool`.
-Active request retries must still recover their lease. A second targets
-read must not discard replies already received. Count a negative result as
-a report and exclude that replica. Duplicate reports, manual changes without
-a sequence and replies from other pools or epochs cannot fill a missing
-slot. Once complete, serve all healthy replicas and apply later changes
-normally. A pause supersedes the previous sweep. Do not issue probes while
-paused or wait on network I/O under the registry lock.
-
-A sender may receive an old unavailability reply after reopening. It must
-neither consume the new timeout budget nor prevent a healthy request from
-proceeding. Retry admission immediately in the current epoch without the
-one-second outage backoff. Each control epoch must recover independently.
-
-## Direct generation and SGLang validation
-
-Keep the async context manager `generation_response(session, method, url,
-**kwargs)` in `router/transport.py`. It wraps exactly one routed aiohttp
-request. Forward the method, URL, payload and timeout. Yield the live
-response for normal parsing. Never follow a redirect. A failure to establish
-the initial connection must surface as `GenerationConnectionError` (define
-it in `router/client.py` as a subclass of `GenerationRejectedError` with
-`code = "generation_connection_failed"`). Release as `failed` and keep the
-pool available. After dispatch, a broken connection, an ambiguous timeout or
-a redirect cannot prove that execution was skipped. Fail closed. Never resend
-the request to another replica.
-
-Besides confirmed context overflow, the following SGLang validation errors
-are conclusive only in a structured HTTP 400 `error.message` string. Match
-the complete messages, including punctuation.
+A known pre-scheduling rejection has outcome `failed`. SGLang reports
+context overflow (including the requested output budget) and media validation through a structured HTTP 400
+`error.message`. Besides the context messages present in the adapter,
+production responses include the following exact message formats.
 
 - `SGLang multimodal placeholders do not match the supplied media.`
-- `Image count N exceeds limit M per request.` where N and M are each one
-  to nine ASCII decimal digits, and N is strictly greater than M.
+- `Image count N exceeds limit M per request.` where N and M are one to
+  nine ASCII digits and N exceeds M.
 - `No data iterator found for token: <|video_pad|>`
 
-Use `SGLangBackend.is_generation_rejection`. Release a confirmed rejection
-as `failed` once. Unknown errors, lookalikes and malformed bodies must
-retain the uncertain lease. Do not classify by status alone.
+An unknown 400, malformed response, 5xx or unconfirmed release leaves
+execution uncertain. Uncertain work stays reserved and the pool cannot
+serve more traffic. A structured 409 `detail.code=STALE_RUN` is final
+for that operation. Unconfirmed cancellation prevents further admissions.
+A stale cancellation cannot affect a replacement run. A failed release
+after dispatch still leaves execution uncertain.
 
-## Session cleanup
+Pause stops new admissions. Publication requires a drained pool. A grant
+that reaches a paused sender is `not_sent`. Resumed work uses current
+weights and preserves healthy owners. In a manually managed registry
+registration and manual health updates are authoritative. Once polling
+has started for a pool, each READY phase needs fresh reports from every
+replica before admitting new work, even before the poller wakes. Negative
+reports count, stale and unsequenced reports do not. Polling is suspended
+during training. Old control replies cannot delay a new epoch.
 
-Discard completed leases and their lease IDs. Keep enough identity to deduplicate
-requests until session close, then forget that session's completed request
-IDs. Keep the closed session ID to fence later turns. Do not discard
-outstanding work on a timer. A release racing with close must leave no
-per-request history once both finish. A completed sessionless request
-remains deduplicated until pool closure.
+## Trainer and SDK compatibility
 
-## Existing behavior
+`RoutingError` carries `code` and optional `retry_key`. Confirmed cancellation
+is `ACQUIRE_CANCELLED`, an expired outage is `CONTROL_TIMEOUT` with its
+scope, and unresolved metadata or execution is `METADATA_UNCERTAIN` or
+`EXECUTION_UNCERTAIN`. Only confirmed cancellation and an owner-specific
+timeout are local routing failures. Rejected episodes follow the existing
+workflow accounting and remote trajectory cleanup contract. Other routing
+errors remain visible as workflow failures.
 
-| Event | Expected outcome |
-| --- | --- |
-| Acquire is retried with the same request ID | If the Router granted the lease but the reply was lost, retry with the original request ID and recover the same lease. Send generation only once. A retry can still recover an active lease during a pause. Repeated release frees capacity once. |
-| A session calls a tool between model turns | Keep its binding for the next turn. Once its generation lease has been released, the tool wait contributes no GPU load. |
-| A session closes while its last lease is outstanding | Reject new turns. An acquire retry can still recover that active lease. Its final release removes the binding. Closing a pool discards session history, and late cleanup calls must leave it closed and empty. |
-| A bound replica is briefly unavailable | The registry reports `UNAVAILABLE`. The client retries admission within its control timeout. Once the owner recovers, send the waiting turn there once. |
-| Generation completes or SGLang confirms a context overflow | Release the lease. For a confirmed rejection use `failed`, including rejected token budgets and overflow after adding the requested output tokens to an expanded multimodal prompt. |
-| Release connection closes or acknowledgement is lost | Use bounded retries on an independent metadata connection with the same lease and outcome. Generate the turn only once. |
-| Execution is uncertain | For an unknown HTTP 400, malformed error body or 5xx, retain the lease on its owner and block further admissions to the pool. A bare `context_length_exceeded` code does not establish that SGLang rejected the request before scheduling. If release cannot be confirmed, retain the lease and fence the pool even after a confirmed generation rejection. |
-| Release returns HTTP 409 with `{"detail":{"code":"STALE_RUN"}}` | Stop after that attempt, surface `EXECUTION_UNCERTAIN` and fence the pool when the control plane is reachable. |
-| Megatron publishes weights | Pause new admissions and drain outstanding leases first. Release a late acquire reply as `not_sent`. After reopening, use the new version on the session's healthy owner. Discard stale health results from an earlier READY phase. |
+The OpenAI chat API must deliver a terminal, machine-readable
+`generation_connection_failed` error to ordinary and streaming SDK
+callers. The SDK must observe a client error before streaming or a typed
+error within an already open stream. A transport failure is a session
+system error, never a completion or a context overflow. Preserve valid
+streaming, tool-validation errors and context-overflow semantics.

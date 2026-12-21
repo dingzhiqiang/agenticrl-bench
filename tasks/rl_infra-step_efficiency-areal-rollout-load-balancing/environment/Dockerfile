@@ -10,7 +10,7 @@ RUN /opt/.venv/bin/python assets.py && rm -rf /root/.cache/huggingface/hub && \
 COPY bench dev_2gpu.sh runtime.tar.gz LICENSE-AReaL ./
 COPY pilot/ pilot/
 COPY areal/ /app/submission/areal/
-COPY smoke.py lease-contract.md /app/submission/
+COPY smoke.py cpu_support.py lease-contract.md /app/submission/
 RUN chown -R agent:agent /app/submission && install -d -o agent -g agent /app && \
     chmod -R a+rX /opt/routing /models/Qwen3-0.6B /data/gsm8k
 ENV HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
