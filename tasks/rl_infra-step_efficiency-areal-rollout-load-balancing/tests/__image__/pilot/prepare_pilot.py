@@ -110,6 +110,22 @@ def prepare(args):
         if name != ADAPTER:
             (candidate / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(submission / name, candidate / name)
+    # Keep the production request and parsing path. Delegate only the
+    # context manager that opens the selected backend connection.
+    remote = candidate / "areal/infra/remote_inf_engine.py"
+    source = remote.read_text()
+    anchor = "                    async with session.request(\n                        routed_request.method,"
+    if source.count(anchor) != 1:
+        raise ValueError("Pinned generation call changed")
+    remote.write_text(
+        source.replace(
+            anchor,
+            """                    from areal.v2.inference_service.router.transport import generation_response
+                    async with generation_response(
+                        session, routed_request.method,""",
+        )
+    )
+    ast.parse(remote.read_text())
     # Both TP1 reader processes report only after AWEX completes its handshake.
     plugin = candidate / "areal/engine/awex/plugins/sglang_plugin.py"
     source = plugin.read_text()

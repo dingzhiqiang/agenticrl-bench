@@ -99,10 +99,9 @@ def main():
     root.mkdir(parents=True, exist_ok=False)
     materialize(repo, root)
     use_starter_policy(root)
-    if args.reference:
-        subprocess.run(
-            ["git", "apply", str(HERE / "solution/routing.patch")], cwd=root, check=True
-        )
+    shutil.copyfile(
+        HERE / "environment" / ROUTER / "transport.py", root / ROUTER / "transport.py"
+    )
     adapter = root / SGLANG
     classifier = method(adapter.read_text(), "SGLangBackend", "is_generation_rejection")
     adapter.write_text(
@@ -113,6 +112,10 @@ def main():
         "    @staticmethod\n"
         f"{classifier}"
     )
+    if args.reference:
+        subprocess.run(
+            ["git", "apply", str(HERE / "solution/routing.patch")], cwd=root, check=True
+        )
     shutil.copyfile(HERE / "environment/requirements.txt", root / "requirements.txt")
     shutil.copyfile(HERE / "instruction.md", root / "instruction.md")
     for name in ("smoke.py", "lease-contract.md"):
