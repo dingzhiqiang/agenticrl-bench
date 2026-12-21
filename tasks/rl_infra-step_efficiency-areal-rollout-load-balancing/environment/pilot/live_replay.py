@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 import json
-import math
+from traffic import aggregate, episode
 import os
 import re
 import socket
@@ -11,7 +11,7 @@ import statistics
 import subprocess
 import sys
 import time
-from collections import Counter
+
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
@@ -57,7 +57,7 @@ async def generate(http, url, text, tokens):
         raise RuntimeError(
             f"Expected {tokens} generated tokens, got {meta['completion_tokens']}"
         )
-    return meta
+    return dict(meta, excerpt=payload["text"][:80])
 
 
 @asynccontextmanager
@@ -202,157 +202,16 @@ async def wave(args, output):
             )
             output.write_text(json.dumps(receipt, indent=2) + "\n")
             return
-        turns = []
-
-        async def turn(name, index, tokens, prompt):
-            launch = time.monotonic()
-
-            async def send(lease):
-                got_lease = time.monotonic()
-                meta = await generate(http, lease.backend_addr, prompt, tokens)
-                turns.append(
-                    {
-                        "session": name,
-                        "turn": index,
-                        "backend": lease.backend_id,
-                        "lease": lease.lease_id,
-                        "version": lease.weight_version,
-                        "router_seconds": got_lease - launch,
-                        "elapsed_seconds": time.monotonic() - launch,
-                        "prompt_tokens": meta.get("prompt_tokens"),
-                        "tokens": meta["completion_tokens"],
-                    }
-                )
-                return meta["completion_tokens"], "completed"
-
-            value, version = await client.execute(http, name, send)
-            if value != tokens or version != 0:
-                raise RuntimeError(
-                    f"Unexpected generation result for {name}: {(value, version)}"
-                )
-
-        async def short(number):
-            name = f"short-{number}"
-            start = time.monotonic()
-            prompt = f"Question {number}: explain why {number} plus 7 has the result it does."
-            await turn(name, 0, 48, prompt)
-            await turn(name, 1, 48, prompt + " Now show a second method.")
-            return time.monotonic() - start
-
-        if args.profile == "skew":
-            await registry.update_health(**identity, backend_id="1", healthy=False)
-            prelude = [
-                asyncio.create_task(
-                    turn(
-                        f"long-{i}",
-                        0,
-                        512,
-                        f"Essay {i}: describe how a city grows over centuries.",
-                    )
-                )
-                for i in range(2)
-            ]
-            await wait_for_busy(http, args.backend[0], 2, prelude)
-            await registry.update_health(**identity, backend_id="1", healthy=True)
-        else:
-            prelude = []
-        started = time.monotonic()
-        sessions = 13 if os.getenv("BENCH_WORKLOAD") == "held-out" else 16
-        durations = await asyncio.gather(*(short(i) for i in range(sessions)))
-        short_finished = time.monotonic()
-        if prelude:
-            await asyncio.gather(*prelude)
-        finished = time.monotonic()
-        snapshot = await registry.snapshot(**identity)
-        expected_turns = 2 * sessions + len(prelude)
-        counts = Counter(entry["backend"] for entry in turns)
-        by_session = {}
-        for event in turns:
-            by_session.setdefault(event["session"], set()).add(event["backend"])
-        if (
-            len(turns) != expected_turns
-            or len({e["lease"] for e in turns}) != expected_turns
-        ):
-            raise RuntimeError("Unexpected generation or duplicate lease in the replay")
-        if set(counts) != {"0", "1"} or any(
-            len(owners) != 1 for owners in by_session.values()
-        ):
-            raise RuntimeError(
-                f"Backend utilization or session ownership mismatch: {counts}"
-            )
-        if snapshot["outstanding"] != 0 or snapshot["state"] != "READY":
-            raise RuntimeError(f"Pool did not drain: {snapshot}")
-        output.write_text(
-            json.dumps(
-                {
-                    "profile": args.profile,
-                    "counts": dict(counts),
-                    "snapshot": snapshot,
-                    "turns": turns,
-                    "short_seconds": durations,
-                    "short_wave_started": started,
-                    "short_wave_finished": short_finished,
-                    "short_wall_seconds": short_finished - started,
-                    "wave_wall_seconds": finished - started,
-                },
-                indent=2,
-            )
-            + "\n"
+        result = await episode(
+            args,
+            registry,
+            identity,
+            client,
+            http,
+            generate,
+            os.environ["BENCH_WORKLOAD"],
         )
-
-
-def percentile(values, quantile):
-    ordered = sorted(values)
-    return ordered[max(0, math.ceil(len(values) * quantile) - 1)]
-
-
-def summarize(results, sm_samples):
-    output = {}
-    for profile, paired in results.items():
-        metrics = {}
-        for scenario, rows in paired.items():
-            durations = [value for row in rows for value in row["short_seconds"]]
-            events = [
-                entry
-                for row in rows
-                for entry in row["turns"]
-                if entry["session"].startswith("short-")
-            ]
-            metrics[scenario] = {
-                "short_p95_s": percentile(durations, 0.95),
-                "short_wave_median_s": statistics.median(
-                    row["short_wall_seconds"] for row in rows
-                ),
-                "short_tokens_per_s": sum(entry["tokens"] for entry in events)
-                / sum(row["short_wall_seconds"] for row in rows),
-                "short_turns_by_backend": dict(
-                    Counter(entry["backend"] for entry in events)
-                ),
-            }
-            windows = [
-                entry
-                for row in rows
-                for entry in sm_samples
-                if row["short_wave_started"] <= entry["start"]
-                and entry["end"] <= row["short_wave_finished"]
-            ]
-            if windows:
-                means = [
-                    statistics.mean(card)
-                    for card in zip(
-                        *(entry["sm_util_pct"] for entry in windows), strict=True
-                    )
-                ]
-                metrics[scenario]["nvml_sm_util_pct_by_gpu"] = means
-                metrics[scenario]["nvml_sm_util_gap_pct_points"] = abs(
-                    means[0] - means[1]
-                )
-                metrics[scenario]["nvml_sm_util_windows"] = len(windows)
-        metrics["p95_speedup"] = (
-            metrics["reference"]["short_p95_s"] / metrics["candidate"]["short_p95_s"]
-        )
-        output[profile] = metrics
-    return output
+        output.write_text(json.dumps(result) + "\n")
 
 
 def stop(process):
@@ -472,6 +331,18 @@ async def orchestrate(args):
                 )
         if args.probe_only:
             return
+        async with aiohttp.ClientSession() as http:
+            ticks = []
+            for _ in range(3):
+                start = time.monotonic()
+                await asyncio.gather(
+                    *(
+                        generate(http, url, "Measure steady-state service.", 96)
+                        for url in endpoints
+                    )
+                )
+                ticks.append((time.monotonic() - start) / 96)
+            tick = statistics.median(ticks)
         telemetry_file = output / "nvml-sm-util.jsonl"
         with (
             telemetry_file.open("w") as stdout,
@@ -484,16 +355,18 @@ async def orchestrate(args):
             )
         processes.append(telemetry)
         results = {
-            profile: {"reference": [], "candidate": []}
-            for profile in ("skew", "uniform")
+            "dynamic": {"reference": [], "least": [], "candidate": []},
+            "uniform": {"least": [], "candidate": []},
         }
         for profile, paired in results.items():
-            for index in range(args.pairs):
+            for index in range(4 if profile == "dynamic" else 2):
                 order = (
-                    ("reference", "candidate")
-                    if index % 2 == 0
-                    else ("candidate", "reference")
+                    ("least", "candidate")
+                    if index in (0, 3)
+                    else ("candidate", "least")
                 )
+                if profile == "dynamic" and index == 0:
+                    order = ("reference", *order)
                 for scenario in order:
                     receipt = output / f"{profile}-{scenario}-{index}.json"
                     with (output / f"{profile}-{scenario}-{index}.log").open(
@@ -507,6 +380,10 @@ async def orchestrate(args):
                             *endpoints,
                             "--profile",
                             profile,
+                            "--index",
+                            str(index),
+                            "--tick",
+                            str(tick),
                             "--output",
                             str(receipt),
                             env=dict(
@@ -533,7 +410,7 @@ async def orchestrate(args):
         sm_samples = [
             json.loads(line) for line in telemetry_file.read_text().splitlines()
         ]
-        summary = summarize(results, sm_samples)
+        summary = aggregate(results, sm_samples)
         (output / "paired-replay.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary), flush=True)
     finally:
@@ -551,13 +428,15 @@ if __name__ == "__main__":
     run_parser.add_argument("--source", type=Path, required=True)
     run_parser.add_argument("--model", type=Path, required=True)
     run_parser.add_argument("--output", type=Path, required=True)
-    run_parser.add_argument("--pairs", type=int, default=2)
+
     run_parser.add_argument("--probe-only", action="store_true")
     wave_parser = modes.add_parser("wave")
     wave_parser.add_argument("--backend", nargs=2, required=True)
     wave_parser.add_argument(
-        "--profile", choices=("skew", "uniform", "probe"), required=True
+        "--profile", choices=("dynamic", "uniform", "probe"), required=True
     )
+    wave_parser.add_argument("--index", type=int, default=0)
+    wave_parser.add_argument("--tick", type=float, default=0)
     wave_parser.add_argument("--busy", type=int, choices=(0, 1), default=0)
     wave_parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()

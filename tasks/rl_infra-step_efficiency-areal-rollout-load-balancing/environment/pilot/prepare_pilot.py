@@ -165,6 +165,18 @@ def prepare(args):
         (replay_root / "areal/__init__.py").write_text(
             '"""AReaL Router subset for the real SGLang replay."""\n'
         )
+    least = root / "replay-runtime" / "least"
+    shutil.copytree(root / "replay-runtime" / "reference", least)
+    backend = least / ROUTER / "backend.py"
+    original = backend.read_text()
+    start = original.index('                cursor = getattr(pool, "_pilot_rr_cursor"')
+    end = original.index("            response = LeaseResponse(", start)
+    backend.write_text(
+        original[:start]
+        + "                backend = min(candidates, key=lambda b: b.outstanding / b.spec.capacity)\n"
+        + original[end:]
+    )
+    ast.parse(backend.read_text())
     assert sha(candidate / "areal/engine/_pilot_submission_rejection.py") == sha(
         submission / ADAPTER
     )

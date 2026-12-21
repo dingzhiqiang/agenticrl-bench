@@ -10,7 +10,7 @@ from uuid import uuid4
 import aiohttp
 from aiohttp import web
 
-from admission import Outage, sender, unconfirmed_cancellation
+from admission import Outage, sender
 from replay import (
     acquire_new,
     expect,
@@ -358,7 +358,6 @@ async def stale_control_replies(classifier):
     """A refusal computed before the pause reaches the sender after READY."""
     from areal.v2.inference_service.router.backend import SetPoolState
 
-    await unconfirmed_cancellation(classifier)
     outage = Outage()
     blocked = asyncio.Event()
     deliver = asyncio.Event()

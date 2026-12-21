@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from groups import SAFETY
 from routing_cases import CASES as SCORED_CASES
 
 
@@ -73,28 +74,34 @@ def main():
     parser.add_argument(
         "--dev-receipt", type=Path, help="Public run receipt collected by verifier"
     )
-    parser.add_argument(
-        "--rerun-dev",
-        action="store_true",
-        help="Independently repeat the public workload before held-out verification",
-    )
     for key in ("repo", "model", "data", "output"):
         parser.add_argument(
             "--" + key, type=Path, default=os.environ.get("BENCH_" + key.upper())
         )
     args = parser.parse_args()
     root = args.submission.resolve()
-    cases = {
+    checks = {
         case.__name__: check_case(root, case.__name__)
         if (root / "areal").is_dir()
         else {"passed": False, "detail": "Missing submitted areal/ tree"}
         for case in SCORED_CASES
     }
+    grouped = {key for members in SAFETY.values() for key in members}
+    cases = {}
+    for name, members in SAFETY.items():
+        details = {k: checks[k] for k in members}
+        cases[name] = {
+            "passed": all(r["passed"] for r in details.values()),
+            "checks": details,
+        }
+    cases.update({k: v for k, v in checks.items() if k not in grouped})
+    assert len(cases) == 16
+    safe = all(cases[k]["passed"] for k in SAFETY)
     passed = sum(result["passed"] for result in cases.values())
     cpu_passed = passed == len(cases)
     report = {
         "cpu_passed": cpu_passed,
-        "load_balancing_passed": cpu_passed,
+        "safety_passed": safe,
         "passed": passed,
         "total": len(cases),
         "cases": cases,
@@ -103,8 +110,8 @@ def main():
         print(json.dumps(report, indent=2))
         return int(not cpu_passed)
     report["gpu_checks"] = {"dev": False, "held-out": False}
-    if not cpu_passed:
-        report.update(reward=0.0, gpu="CPU checks failed")
+    if not safe:
+        report.update(reward=0.0, gpu="Safety checks failed")
     else:
         if not args.dev_receipt or not all(
             (args.repo, args.model, args.data, args.output)
@@ -150,11 +157,9 @@ def main():
             ]
             for key in ("repo", "model", "data", "output"):
                 command.extend(["--" + key, str(getattr(args, key))])
-            if not args.rerun_dev:
-                report["gpu_checks"]["dev"] = True
             seen = {receipt["run_id"]}
-            for workload in ["dev", "held-out"] if args.rerun_dev else ["held-out"]:
-                output = args.output / workload if args.rerun_dev else args.output
+            for workload in ("dev", "held-out"):
+                output = args.output / workload
                 command[command.index("--workload") + 1] = workload
                 command[command.index("--output") + 1] = str(output)
                 run = subprocess.run(command, stdout=sys.stderr)
@@ -176,13 +181,17 @@ def main():
                     and run_id not in seen
                     and result.get("submission_sha256") == hashes
                 )
-                if not valid:
-                    report.update(reward=0.0, gpu=f"{workload} failed")
-                    break
-                report["gpu_checks"][workload] = True
-                seen.add(run_id)
+                report["gpu_checks"][workload] = (
+                    valid and result.get("performance_passed") is True
+                )
+                if valid:
+                    seen.add(run_id)
             else:
-                report.update(reward=1.0, gpu="passed")
+                gpu_ok = all(report["gpu_checks"].values())
+                report.update(
+                    reward=float(cpu_passed and gpu_ok),
+                    gpu="passed" if gpu_ok else "performance or correctness failed",
+                )
     print(json.dumps(report, indent=2))
     return int(not report["reward"])
 

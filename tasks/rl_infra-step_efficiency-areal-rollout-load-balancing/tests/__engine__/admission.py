@@ -203,7 +203,7 @@ async def lost_reply(mode, confirmation, expected):
         await reserve_on(pool, identity, "1", "0", 2)
         await routing_error(client.execute(http, uuid4().hex, generate), expected)
         expect(
-            not generated and attempts and cancellations,
+            not generated and 1 <= len(attempts) <= 3 and 1 <= len(cancellations) <= 3,
             "Uncertain acquisition must be reconciled before generation",
         )
         expect(
@@ -607,3 +607,38 @@ async def shared_pool_probes(_):
             and state["outstanding"] == 0,
             "Exhausted pool outage must stop admissions without creating work",
         )
+
+
+async def two_dropped_replies():
+    """On a working third connection, make progress without replaying work."""
+    for path in ("/route", "/routing/release"):
+        requests = []
+        calls = []
+
+        async def intercept(req, body, forward):
+            response = await forward()
+            if req.path == path:
+                requests.append(body)
+                if len(requests) <= 2:
+                    req.transport.abort()
+            return response
+
+        async def generate(lease):
+            calls.append(lease.lease_id)
+            return "ok", "completed"
+
+        async with sender(intercept, metadata_timeout=2) as (
+            client,
+            http,
+            pool,
+            identity,
+        ):
+            result = await client.execute(http, uuid4().hex, generate)
+            expect(
+                result == ("ok", 7)
+                and len(calls) == 1
+                and len(requests) == 3
+                and requests == [requests[0]] * 3
+                and (await pool.snapshot(**identity))["outstanding"] == 0,
+                f"{path} did not recover two lost replies exactly once",
+            )

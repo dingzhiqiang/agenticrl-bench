@@ -47,6 +47,9 @@ async def new_pool(capacities=(1, 4), *, registry=None):
     )
 
     backend = BackendRegistry() if registry is None else registry
+    if registry is None:
+        # Accounting checks describe an instantaneous cold burst.
+        backend._clock = lambda: 100.0
     identity = {"pool_id": uuid4().hex, "run_id": uuid4().hex}
     await backend.register(
         RegisterBackends(
@@ -534,7 +537,7 @@ async def lost_release_reply(_, *, execute):
     )
     expect(
         (output, state, count) == (("tokens", 7), "READY", 0)
-        and releases.count("completed") >= 2,
+        and 2 <= releases.count("completed") <= 3,
         f"Lost release response was not recovered idempotently: {output, state, count, releases}",
     )
 
@@ -552,7 +555,7 @@ async def all_release_attempts_fail(_, *, execute):
         expect(
             (output, state, count)
             == (("RoutingError", "EXECUTION_UNCERTAIN"), "FAILED", 1)
-            and releases
+            and 1 <= len(releases) <= 3
             and all(outcome == "completed" for outcome in releases),
             f"Unconfirmed release ({fault}) was treated as terminal: {output, state, count, releases}",
         )

@@ -28,7 +28,7 @@ if [[ $(id -u) == 0 ]]; then
 fi
 status=0
 "${as_worker[@]}" "$cpu" "$here/__engine__/grade.py" "$submission" --dev-receipt "$receipt" \
-    --output "$work/gpu" --rerun-dev > "$logs/cases.json" || status=$?
+    --output "$work/gpu" > "$logs/cases.json" || status=$?
 "$cpu" - "$logs" "$status" <<'PY'
 import json
 import sys

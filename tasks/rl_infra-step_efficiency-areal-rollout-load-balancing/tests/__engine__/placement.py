@@ -271,7 +271,7 @@ def mixed_history(profile, i, rng, rank, capacity):
             age = rng.uniform(7, 14)
             yield from active_mix(i, rng, sid, age, left, overlap=True)
             yield Turn(i, sid, -age + 0.15, -age + 0.6, "not_sent", retry=True)
-        elif profile is changed_epoch:
+        elif profile in (changed_epoch, epoch_shift):
             # The old version has the opposite tool mix. The new version's
             # short decodes may recur several times inside one horizon.
             for n in range(8):
@@ -372,6 +372,47 @@ ORDERED = (
 )
 
 
+def convoy(i, rng, rank, capacity):
+    # The busiest-looking replica will empty first. All other owners
+    # have open sessions with repeatable near-term tool completions.
+    for _ in range(capacity):
+        for _ in range(rng.randint(3, 5)):
+            gap = rng.uniform(7, 10) if rank == 0 else rng.uniform(1.4, 2.8)
+            yield from recurring(i, rng, service=6, gap=gap, offset=0.6, active=False)
+        if rank == 0:
+            yield from recurring(i, rng, service=6, gap=8, offset=5.1, active=True)
+
+
+def inversion(i, rng, rank, capacity):
+    for _ in range(capacity):
+        for _ in range(2 if rank == 0 else 1):
+            age = rng.uniform(3, 6)
+            left = rng.uniform(0.4, 1.3) if rank == 0 else rng.uniform(6, 10)
+            yield from recurring(
+                i, rng, service=age + left, gap=8, offset=age, active=True, repeats=5
+            )
+
+
+def epoch_shift(i, rng, rank, capacity):
+    # A release-only slowdown and its reversal at publication. No idle
+    # gap gives away which population is current.
+    for n in range(15):
+        end = -128 - 5 * n
+        duration = 16 if rank == 0 else 8.2
+        yield Turn(i, uuid4().hex, end - duration, end, close=True)
+    for n in range(5):
+        duration = (8.1 if rank == 0 else 16) * rng.uniform(0.98, 1.02)
+        end = -12 - 4 * n
+        yield Turn(i, uuid4().hex, end - duration, end, close=True)
+    for _ in range(capacity):
+        for _ in range(2 if rank == 0 else 1):
+            age = rng.uniform(7, 7.4)
+            yield Turn(i, uuid4().hex, -age, (8.1 if rank == 0 else 16) - age)
+
+
+UNEVEN = (convoy, inversion, epoch_shift)
+
+
 async def wave(profile, rng, index, *, mode="basic"):
     from areal.v2.inference_service.router.backend import (
         Acquire,
@@ -406,7 +447,7 @@ async def wave(profile, rng, index, *, mode="basic"):
         if t.retry
     ]
     events.append((0, 1, -1))
-    if profile is changed_epoch:
+    if profile in (changed_epoch, epoch_shift):
         events.append((-120, 1, -2))
     registry = BackendRegistry()
     now = rng.uniform(1000, 10000)
@@ -438,7 +479,8 @@ async def wave(profile, rng, index, *, mode="basic"):
             continue
         if j == -1:
             expect(
-                len(
+                profile in UNEVEN
+                or len(
                     set(Fraction(n, c) for n, c in zip(counts, capacities, strict=True))
                 )
                 == 1,
@@ -455,7 +497,7 @@ async def wave(profile, rng, index, *, mode="basic"):
                 ]
                 expect(
                     0 <= k < size
-                    and loads[k] == min(loads)
+                    and (profile in UNEVEN or loads[k] == min(loads))
                     and lease.weight_version == version,
                     "Wave violated capacity priority or used stale weights",
                 )
@@ -536,7 +578,9 @@ def placement_check(name, profiles):
         metrics = {}
         missed = []
         for profile in profiles:
-            regimes = [("basic", 71681), ("mixed", 85411)]
+            regimes = [("basic", 71681)]
+            if profile not in UNEVEN:
+                regimes.append(("mixed", 85411))
             if profile in ORDERED:
                 regimes.append(("ordered", 39149))
             for mode, seed in regimes:
@@ -563,11 +607,12 @@ def placement_check(name, profiles):
 
 
 PLACEMENT_CASES = (
-    placement_check(
-        "long_decodes", (tail_interference, remaining_decode, changed_epoch)
-    ),
-    placement_check(
-        "returning_sessions", (first_tool_wait, tool_cadence, concurrent_turns)
-    ),
-    placement_check("replica_selection", (replica_service, mixed_burst)),
+    placement_check("first_return", (first_tool_wait,)),
+    placement_check("tool_phases", (tool_cadence,)),
+    placement_check("parallel_turns", (concurrent_turns,)),
+    placement_check("return_burst", (convoy, mixed_burst)),
+    placement_check("decode_skew", (tail_interference, inversion)),
+    placement_check("residual_service", (remaining_decode,)),
+    placement_check("replica_drift", (replica_service,)),
+    placement_check("new_policy_version", (changed_epoch, epoch_shift)),
 )
