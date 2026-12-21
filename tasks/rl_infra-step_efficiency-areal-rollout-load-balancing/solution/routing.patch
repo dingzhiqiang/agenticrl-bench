@@ -31,6 +31,85 @@
              message.startswith(
                  "Requested token count exceeds the model's maximum context length"
              )
+--- a/areal/experimental/openai/proxy/proxy_rollout_server.py
++++ b/areal/experimental/openai/proxy/proxy_rollout_server.py
+@@ -45,7 +45,7 @@
+ from areal.utils.logging import getLogger
+ from areal.utils.network import find_free_ports, gethostip
+ from areal.v2.inference_service.router.backend import RoutingError
+-from areal.v2.inference_service.router.client import backend_session
++from areal.v2.inference_service.router.client import GenerationConnectionError, backend_session
+
+ from .server import (
+     ANTHROPIC_MESSAGES_PATHNAME,
+@@ -330,13 +330,14 @@
+ app = FastAPI()
+
+
++@app.exception_handler(GenerationConnectionError)
+ @app.exception_handler(InvalidToolCallError)
+ async def invalid_tool_call_error_response(
+-    _request: Request, exc: InvalidToolCallError
++    _request: Request, exc: InvalidToolCallError | GenerationConnectionError
+ ) -> JSONResponse:
+     """Return a protocol-native, explicitly non-retryable model error."""
+     return JSONResponse(
+-        status_code=422,
++        status_code=424 if isinstance(exc, GenerationConnectionError) else 422,
+         content={
+             "type": "error",
+             "error": {
+@@ -1147,6 +1148,9 @@
+             _engine, session_data.backend_session_id, close=False
+         ):
+             return await create_fn(**client_kwargs)
++    except GenerationConnectionError as exc:
++        session_data.mark_system_error(f"{type(exc).__name__}: {exc}")
++        raise
+     except RoutingError as e:
+         session_data.mark_system_error(str(e))
+         # 409 is intentionally not an SDK-transparent retry status. A metadata
+@@ -1323,13 +1327,13 @@
+         yield "data: [DONE]\n\n"
+     except asyncio.CancelledError:
+         raise
+-    except InvalidToolCallError as exc:
++    except (InvalidToolCallError, GenerationConnectionError) as exc:
+         # The HTTP response has already started so the FastAPI exception
+         # handler cannot return its 422 response here. Preserve the same
+         # non-retryable error semantics in the OpenAI SSE payload; otherwise
+         # downstream gateways classify this as a retryable server_error and
+         # Claude Code silently retries the malformed model action.
+-        logger.warning("Ending stream after invalid tool JSON: %s", exc)
++        logger.warning("Ending stream after non-retryable error: %s", exc)
+         error = {
+             "error": {
+                 "message": str(exc),
+--- a/areal/infra/workflow_executor.py
++++ b/areal/infra/workflow_executor.py
+@@ -1517,6 +1517,22 @@
+             except (WorkflowContractError, RoutingError) as exc:
+                 manager.on_rollout_rejected()
+                 record_arena_stream_disposition(False)
++                if isinstance(exc, RoutingError) and (
++                    exc.code == "ACQUIRE_CANCELLED"
++                    or (
++                        exc.code == "CONTROL_TIMEOUT"
++                        and exc.retry_key is not None
++                        and exc.retry_key.startswith("backend:")
++                    )
++                ):
++                    trace_session_event(
++                        "mark_finalized",
++                        task_id=task_id,
++                        status="rejected",
++                        reason=exc.code.lower(),
++                    )
++                    await self._clear_rejected_trajectory(traj)
++                    return None
+                 trace_session_event(
+                     "mark_finalized",
+                     task_id=task_id,
 --- a/areal/v2/inference_service/router/app.py
 +++ b/areal/v2/inference_service/router/app.py
 @@ -286,7 +286,10 @@
@@ -231,16 +310,17 @@
 
 
  @dataclass
-@@ -114,7 +253,7 @@
+@@ -114,7 +253,8 @@
      control_seq: int = -1
      version: int = 0
      last_command: SetPoolState | None = None
 -    round_robin_index: int = 0
++    polled: bool = False
 +    pending_health: set[str] | None = None
      sessions: dict[str, str] = field(default_factory=dict)
      closed_sessions: set[str] = field(default_factory=set)
      session_outstanding: dict[str, int] = field(default_factory=dict)
-@@ -184,11 +323,33 @@
+@@ -184,11 +324,33 @@
                  raise RoutingError("SESSION_CLOSED")
              if pool.state != "READY":
                  raise RoutingError(pool.state)
@@ -279,7 +359,7 @@
              response = LeaseResponse(
                  lease_id=uuid.uuid4().hex,
                  backend_id=backend.spec.backend_id,
-@@ -199,6 +360,7 @@
+@@ -199,6 +361,7 @@
              pool.requests[request.request_id] = lease
              pool.leases[response.lease_id] = lease
              backend.outstanding += 1
@@ -287,7 +367,7 @@
              if request.session_id is not None:
                  pool.sessions[request.session_id] = response.backend_id
                  pool.session_outstanding[request.session_id] = (
-@@ -209,24 +371,60 @@
+@@ -209,24 +372,60 @@
      async def release(self, request: Release) -> None:
          async with self._lock:
              pool = self._pool(request.pool_id, request.run_id)
@@ -365,7 +445,7 @@
 
      @staticmethod
      def _remove_closed_binding(pool: Pool, session_id: str | None) -> None:
-@@ -241,6 +439,10 @@
+@@ -241,6 +440,10 @@
              pool = self._pool(request.pool_id, request.run_id)
              if pool.state == "CLOSED":
                  return
@@ -376,7 +456,7 @@
              pool.closed_sessions.add(request.session_id)
              # The session tombstone now rejects retries of finished requests.
              # Keep active leases so a lost acquire reply can still be retried
-@@ -281,6 +483,7 @@
+@@ -281,6 +484,7 @@
                  # teardown, never a lease TTL or a hot takeover mechanism.
                  for backend in pool.backends.values():
                      backend.outstanding = 0
@@ -384,7 +464,7 @@
              if request.state == "CLOSED":
                  # Keep the pool registration/control fence so delayed register
                  # cannot resurrect this run, but discard all execution history.
-@@ -291,6 +494,14 @@
+@@ -291,6 +495,16 @@
                  pool.sessions.clear()
                  pool.closed_sessions.clear()
                  pool.session_outstanding.clear()
@@ -395,21 +475,24 @@
 +                    backend.durations.clear()
 +                    backend.cycles.clear()
 +                    backend.last_sample = None
-+            pool.pending_health = None
++            pool.pending_health = (
++                set(pool.backends) if pool.polled and request.state == "READY" else None
++            )
              pool.state = request.state
              pool.version = request.weight_version
              pool.control_seq = request.control_seq
-@@ -318,6 +529,9 @@
+@@ -318,6 +532,10 @@
 
      async def health_targets(self) -> list[tuple[str, str, str, str, int]]:
          async with self._lock:
 +            for pool in self._pools.values():
 +                if pool.state == "READY" and pool.pending_health is None:
++                    pool.polled = True
 +                    pool.pending_health = set(pool.backends)
              return [
                  (
                      pool_id,
-@@ -351,3 +565,5 @@
+@@ -351,3 +569,5 @@
                  # its failure nor its success describes the current generation.
                  return
              pool.backends[backend_id].healthy = healthy
@@ -447,20 +530,7 @@
  T = TypeVar("T")
  current_backend_session: ContextVar[str | None] = ContextVar(
      "backend_session", default=None
-@@ -49,6 +58,12 @@
-
- class GenerationRejectedError(Exception):
-     """A backend adapter confirmed rejection before scheduling generation."""
-+
-+
-+class GenerationConnectionError(GenerationRejectedError):
-+    """No request reached the generation backend."""
-+
-+    code = "generation_connection_failed"
-
-
- class RouteClient:
-@@ -79,6 +94,8 @@
+@@ -85,6 +94,8 @@
          self._closed: set[str] = set()
          self._failed = False
          self._tasks: set[asyncio.Task] = set()
@@ -469,7 +539,7 @@
 
      def set_sender_state(self, paused: bool, control_seq: int) -> None:
          with self._lock:
-@@ -88,46 +105,143 @@
+@@ -94,46 +105,143 @@
                  raise RoutingError("STALE_CONTROL")
              if self._failed and not paused:
                  raise RoutingError("FAILED")
@@ -636,7 +706,7 @@
 
      async def release(
          self, session: aiohttp.ClientSession, lease: LeaseResponse, outcome: str
-@@ -244,7 +358,7 @@
+@@ -250,7 +358,7 @@
          execution: Execution,
          generate: Callable[[LeaseResponse], Awaitable[tuple[T, str]]],
      ) -> tuple[T, int]:
@@ -645,7 +715,7 @@
          while True:
              with self._lock:
                  closed = execution.session_id in self._closed
-@@ -256,8 +370,12 @@
+@@ -262,8 +370,12 @@
                  raise RoutingError("FAILED")
              if paused:
                  # Intentional training pauses do not consume the health budget.
@@ -659,7 +729,7 @@
                  continue
              # The ID is reused by _post's HTTP retries, never by a second generate.
              request = {
-@@ -267,12 +385,15 @@
+@@ -273,12 +385,15 @@
                  "session_id": execution.session_id,
              }
              try:
@@ -679,7 +749,7 @@
                      await asyncio.sleep(0.05)
                      continue
                  if exc.code == "UNAVAILABLE":
-@@ -285,23 +406,24 @@
+@@ -291,23 +406,24 @@
                              or seq != self._control_seq
                          )
                      if interrupted:

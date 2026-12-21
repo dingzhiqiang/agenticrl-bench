@@ -1,6 +1,6 @@
 # AReaL rollout load balancing
 
-[Participant instructions](../instruction.md) · [Correctness checks](../tests/__engine__/routing_cases.py) · [Incident replays](../tests/__engine__/incidents.py) · [Placement profiles](../tests/__engine__/placement.py) · [Calibration](CALIBRATION.md)
+[Participant instructions](../instruction.md) · [Correctness checks](../tests/__engine__/routing_cases.py) · [Incident replays](../tests/__engine__/incidents.py) · [Integration checks](../tests/__engine__/boundaries.py) · [Placement profiles](../tests/__engine__/placement.py) · [Calibration](CALIBRATION.md)
 
 ## Run with Harbor
 
@@ -21,12 +21,11 @@ their own virtual environment. The participant receives the round-robin starter
 in `/app/submission`, a read-only GPU runner and a round-robin comparison
 runtime. The oracle applies the reference patch and runs the public recipe.
 Harbor transfers the submitted source and public receipt to the verifier.
-The verifier runs thirteen routing and recovery checks, including real
-loopback HTTP failures, then three online placement profiles. Each profile
-scores decisions at equal normalized load against the next five seconds of
-background work. All profiles include basic and mixed traffic. Tool and
-burst profiles also test decisions that depend on event order. Each profile
-must pass every applicable regime. After all 16 pass, the verifier checks that the
+The verifier runs eleven routing checks, two integration checks with the
+workflow executor and OpenAI SDK, and three placement checks. These checks
+group the eight traffic patterns by the decisions they exercise. A check
+passes when each of its regimes saves at least 60% of avoidable interference.
+After all 16 pass, the verifier checks that the
 receipt matches those sources, then runs both the public and held-out GPU loads.
 Each GPU run includes replay and two Megatron/AWEX training updates.
 
@@ -43,11 +42,11 @@ The public launcher and verifier can also use explicit local paths.
 Install `harbor-rewardkit==0.2.3` in a separate tool environment and put `rewardkit` on PATH.
 From the task root, set `WORK` to a fresh working directory, `BENCH_MODEL` to the
 local Qwen3-0.6B model, and `BENCH_DATA` to the directory containing
-`train-00000-of-00001.parquet`. Use Python 3.12 for the CPU tests and the pinned GPU interpreter for training.
+`train-00000-of-00001.parquet`. Use Python 3.12 with `environment/requirements.txt` for the CPU tests and the pinned GPU interpreter for training.
 
 ```bash
 mkdir -p "$WORK/submission"
-cp -r environment/areal environment/smoke.py environment/lease-contract.md "$WORK/submission/"
+cp -r environment/areal environment/{smoke.py,cpu_support.py,lease-contract.md} "$WORK/submission/"
 export BENCH_SUBMISSION="$WORK/submission" BENCH_DEV_DIR="$WORK/dev"
 export BENCH_REPO="$PWD/environment/runtime.tar.gz" BENCH_RUNNER="$PWD/environment/bench"
 export BENCH_DEV_RECEIPT="$WORK/dev/gpu-result.json" BENCH_LOG_DIR="$WORK/verifier"
@@ -61,8 +60,8 @@ bash tests/test.sh
 
 For a CPU-only comparison, run the following command before and after
 applying the patch. The starter should pass 0/16 and the reference 16/16.
-The JSON report includes each profile’s selected, uniform and hindsight costs
-and the fraction of avoidable overlap saved. This diagnostic does not issue
+The JSON report includes selected, uniform and hindsight costs for passing
+checks. Failed placement checks list the regimes below the threshold. This diagnostic does not issue
 a Harbor reward.
 
 ```bash

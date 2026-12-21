@@ -49,6 +49,8 @@ def materialize(repo, root):
         f"{ROUTER}/state.py",
         f"{ROUTER}/strategies.py",
         "areal/utils/logging.py",
+        "areal/infra/workflow_executor.py",
+        "areal/experimental/openai/proxy/proxy_rollout_server.py",
         SGLANG,
     )
     for path in files:
@@ -98,6 +100,12 @@ def main():
     repo, root = args.areal_repo.resolve(), args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     materialize(repo, root)
+    replace_once(
+        root,
+        CLIENT,
+        "class RouteClient:",
+        'class GenerationConnectionError(GenerationRejectedError):\n    """No request reached the generation backend."""\n\n    code = "generation_connection_failed"\n\n\nclass RouteClient:',
+    )
     use_starter_policy(root)
     shutil.copyfile(
         HERE / "environment" / ROUTER / "transport.py", root / ROUTER / "transport.py"
@@ -118,7 +126,7 @@ def main():
         )
     shutil.copyfile(HERE / "environment/requirements.txt", root / "requirements.txt")
     shutil.copyfile(HERE / "instruction.md", root / "instruction.md")
-    for name in ("smoke.py", "lease-contract.md"):
+    for name in ("smoke.py", "cpu_support.py", "lease-contract.md"):
         shutil.copyfile(HERE / "environment" / name, root / name)
 
 
