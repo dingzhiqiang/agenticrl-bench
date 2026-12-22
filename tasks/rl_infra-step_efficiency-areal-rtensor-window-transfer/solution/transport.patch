@@ -1,0 +1,860 @@
+--- a/areal/infra/rpc/rdma_tensor_batch.py
++++ b/areal/infra/rpc/rdma_tensor_batch.py
+@@ -12,8 +12,10 @@
+ import hashlib
+ import hmac
+ import logging
++import math
+ import mmap
+ import os
++import sys
+ import threading
+ import time
+ import uuid
+@@ -288,43 +290,114 @@
+         self.rdma = SlotPool(capacity // 2, count)
+         self.shm = threading.BoundedSemaphore(count)
+
++    def _reserve(self, mode: Mode) -> RegisteredBuffer | None:
++        if mode == "rdma":
++            return self.rdma.take(wait=False)
++        if not self.shm.acquire(blocking=False):
++            raise ExportBusy("SHM export busy")
++        return None
++
++    def _return(self, slot: RegisteredBuffer | None) -> None:
++        if slot is None:
++            self.shm.release()
++        else:
++            self.rdma.put(slot)
++
+     def offer(
+         self, tensors: list[torch.Tensor], mode: Mode, offset: int, capacity: int
+     ) -> WindowOffer:
+-        length = sum(t.nbytes for t in tensors)
++        if mode not in ("shm", "rdma") or sys.byteorder != "little":
++            raise RTensorTransportUnavailableError("Unsupported mode")
++        if not all(
++            t.device.type == "cpu"
++            and t.layout == torch.strided
++            and str(t.dtype) in DTYPES
++            and not t.is_conj()
++            and not t.is_neg()
++            for t in tensors
++        ):
++            raise RTensorTransportUnavailableError("Unsupported tensor")
++        total = sum(t.nbytes for t in tensors)
+         if (
+-            mode != "shm"
+-            or not length
+-            or offset
+-            or length > min(capacity, self.rdma.capacity)
++            type(offset) is not int
++            or offset < 0
++            or offset >= max(1, total)
++            or type(capacity) is not int
++            or capacity < 1
+         ):
+-            raise RTensorTransportUnavailableError("Only small local batches")
++            raise ValueError("Invalid requested window")
++        length = min(total - offset, self.rdma.capacity, capacity)
+         lease = uuid.uuid4().hex
+-        path = _shm_path(lease)
+-        with path.open("xb") as out:
+-            for t in tensors:
+-                out.write(t.contiguous().view(torch.uint8).numpy().tobytes())
+-        timer = threading.Timer(TIMEOUT_S * 3, self.release, (lease,))
+-        timer.daemon = True
+-        with self.lock:
+-            self.live[lease] = ExportLease(None, path, timer, mode)
+-            timer.start()
+-        return WindowOffer(
++        offer = WindowOffer(
+             lease=lease,
+             mode=mode,
+-            length=length,
+             offset=offset,
++            length=length,
+             specs=[[str(t.dtype), list(t.shape)] for t in tensors],
+-            crc=zlib.crc32(path.read_bytes()),
+         )
++        slot = self._reserve(mode)
++        path = None
++        try:
++            if length and mode == "shm":
++                path = _shm_path(lease)
++                fd = os.open(path, os.O_EXCL | os.O_CREAT | os.O_RDWR, 0o600)
++                try:
++                    os.posix_fallocate(fd, 0, length)
++                    with mmap.mmap(fd, length) as region:
++                        _copy_window(region, tensors, offset, length, to_region=True)
++                        offer["crc"] = zlib.crc32(region)
++                finally:
++                    os.close(fd)
++            elif length:
++                assert slot is not None
++                slot.start()
++                _copy_window(slot.region, tensors, offset, length, to_region=True)
++                offer.update(
++                    endpoint=slot.endpoint,
++                    address=slot.address,
++                    crc=zlib.crc32(memoryview(slot.region)[:length]),
++                )
++            timer = threading.Timer(
++                TIMEOUT_S * 3, self.release, args=(lease,), kwargs={"expired": True}
++            )
++            timer.daemon = True
++            with self.lock:
++                self.live[lease] = ExportLease(slot, path, timer, mode)
++                timer.start()
++            return offer
++        except BaseException:
++            with self.lock:
++                self.live.pop(lease, None)
++            self._return(slot)
++            if path is not None:
++                path.unlink(missing_ok=True)
++            raise
+
+     def release(self, lease: str, *, expired: bool = False) -> bool:
++        if not isinstance(lease, str) or not lease:
++            return False
+         with self.lock:
+             record = self.live.pop(lease, None)
+-        if record is None:
+-            return False
+-        record.timer.cancel()
+-        record.path.unlink(missing_ok=True)
++            if record is None:
++                return lease in self.released
++            if not expired:
++                self.released.append(lease)
++        slot, path, timer, mode = record
++        timer.cancel()
++        try:
++            if path is not None:
++                path.unlink(missing_ok=True)
++            if expired:
++                logger.warning("RTENSOR_LEASE_EXPIRED mode=%s", mode)
++                if slot is not None:
++                    # On failed deregistration the pool must lose this slot.
++                    slot.close()
++        except BaseException:
++            if slot is None:
++                self._return(None)
++            raise
++        else:
++            self._return(slot)
+         return True
+
+
+@@ -338,6 +411,8 @@
+             name: threading.BoundedSemaphore(limit)
+             for name, limit in (("rdma", 6), ("shm", 2), ("http", 2))
+         }
++        self._wait = {name: deque() for name in self.admission}
++        self._queue_lock = threading.Lock()
+         self._stats: Counter[str] = Counter()
+         self._stats_lock = threading.Lock()
+
+@@ -381,15 +456,31 @@
+             if reason:
+                 self._stats["fallback_" + reason] += 1
+
++    async def take_turn(self, mode: str):
++        ticket = object()
++        queue = self._wait[mode]
++        sem = self.admission[mode]
++        with self._queue_lock:
++            queue.append(ticket)
++        try:
++            while True:
++                with self._queue_lock:
++                    if queue[0] is ticket and sem.acquire(blocking=False):
++                        queue.popleft()
++                        return sem
++                await asyncio.sleep(0.002)
++        except BaseException:
++            with self._queue_lock:
++                queue.remove(ticket)
++            raise
++
+     @asynccontextmanager
+     async def inflight_limit(self, mode: str) -> AsyncIterator[None]:
+-        limit = self.admission[mode]
+-        while not limit.acquire(blocking=False):
+-            await asyncio.sleep(0.01)
++        sem = await self.take_turn(mode)
+         try:
+             yield
+         finally:
+-            limit.release()
++            sem.release()
+
+
+ runtime = RTensorTransport()
+@@ -414,6 +505,69 @@
+     return "shm" if peer == local_ip() else "rdma"
+
+
++def _validate_identity(
++    offer: WindowOffer, mode: str, ids: list[str], offset: int
++) -> None:
++    if (
++        not isinstance(offer, dict)
++        or offer.get("mode") != mode
++        or offer.get("ids") != ids
++        or offer.get("offset") != offset
++        or type(offer.get("offset")) is not int
++        or not _valid_lease(offer.get("lease"))
++    ):
++        raise RTensorTransportUnavailableError("Invalid descriptor identity")
++
++
++def _validate_metadata(
++    offer: WindowOffer, peer: str, mode: str, ids: list[str], offset: int
++) -> list[tuple[torch.dtype, list[int]]]:
++    specs = offer.get("specs")
++    if not isinstance(specs, list) or len(specs) != len(ids):
++        raise RTensorTransportUnavailableError("Invalid descriptor count")
++    total = 0
++    shapes = []
++    for spec in specs:
++        if not isinstance(spec, list) or len(spec) != 2 or not isinstance(spec[0], str):
++            raise RTensorTransportUnavailableError("Invalid tensor descriptor")
++        name, shape = spec
++        dtype = DTYPES.get(name)
++        if (
++            dtype is None
++            or not isinstance(shape, list)
++            or len(shape) > 64
++            or any(type(dim) is not int or not 0 <= dim < 2**63 for dim in shape)
++        ):
++            raise RTensorTransportUnavailableError("Invalid tensor metadata")
++        total += math.prod(shape) * dtype.itemsize
++        shapes.append((dtype, shape))
++    length = offer.get("length")
++    if total > MAX_BATCH_BYTES:
++        raise MemoryError("RTensor batch exceeds configured limit")
++    if (
++        type(length) is not int
++        or length < 0
++        or length > runtime.imports.capacity
++        or offset + length > total
++        or (length == 0 and total != 0)
++    ):
++        raise RTensorTransportUnavailableError("Invalid tensor byte budget")
++    if length and (type(offer.get("crc")) is not int or not 0 <= offer["crc"] < 2**32):
++        raise RTensorTransportUnavailableError("Invalid window CRC")
++    if length and mode == "rdma":
++        endpoint, address = offer.get("endpoint"), offer.get("address")
++        if (
++            not isinstance(endpoint, str)
++            or type(address) is not int
++            or not 0 < address < 2**64 - length
++        ):
++            raise RTensorTransportUnavailableError("Invalid registration")
++        host, port = _host_port(endpoint)
++        if host != peer or not 0 < port < 65536:
++            raise RTensorTransportUnavailableError("Wrong RDMA peer")
++    return shapes
++
++
+ def _consume(offer: WindowOffer, tensors: list[torch.Tensor]) -> ReadTimings:
+     length = offer["length"]
+     if not length:
+@@ -448,42 +602,200 @@
+         return ReadTimings(time.monotonic() - start, *copy(slot.region))
+
+
+-async def fetch(
+-    session: aiohttp.ClientSession, node_addr: str, ids: list[str]
+-) -> list[torch.Tensor]:
+-    peer, _ = _host_port(node_addr)
+-    mode = _mode(peer)
+-    base = f"http://{node_addr}/data/rdma"
+-    headers = {AUTH_HEADER: job_token()}
+-    body = dict(mode=mode, shard_ids=ids, offset=0, capacity=runtime.imports.capacity)
+-    async with runtime.inflight_limit(mode):
+-        async with session.post(
+-            base + "/resolve",
+-            json=body,
+-            headers=headers,
+-            timeout=TIMEOUT_S,
+-            allow_redirects=False,
+-        ) as resp:
+-            if resp.status != 200:
+-                raise RTensorTransportUnavailableError("Resolve failed")
+-            offer = await resp.json()
+-        result = [
+-            torch.empty(shape, dtype=DTYPES[name]) for name, shape in offer["specs"]
++async def _release(
++    session: aiohttp.ClientSession, url: str, headers: dict[str, str], lease: str
++) -> bool:
++    for attempt in range(3):
++        try:
++            async with session.post(
++                url + "/release",
++                json={"lease": lease},
++                headers=headers,
++                timeout=min(3, TIMEOUT_S),
++                allow_redirects=False,
++            ) as response:
++                if response.status == 200:
++                    return True
++        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, OSError):
++            pass
++        if attempt < 2:
++            await asyncio.sleep(0.05 * (attempt + 1))
++    logger.warning("RTENSOR_ACK_LOST peer=%s", url)
++    runtime.record("ack_lost", 0)
++    return False
++
++
++@dataclass
++class Batch:
++    versions: list[str] | None
++    tensors: list[torch.Tensor]
++    total: int
++
++    @classmethod
++    def allocate(
++        cls,
++        ids: list[str],
++        unique: list[str],
++        shapes: list[tuple[torch.dtype, list[int]]],
++        offer: WindowOffer,
++    ) -> Batch:
++        sizes = {
++            sid: math.prod(shape) * dtype.itemsize
++            for sid, (dtype, shape) in zip(unique, shapes, strict=True)
++        }
++        total = sum(sizes.values())
++        versions = offer.get("versions")
++        if ("versions" in offer or offer["length"] < total) and (
++            not isinstance(versions, list)
++            or len(versions) != len(unique)
++            or not all(isinstance(v, str) and v for v in versions)
++        ):
++            raise RTensorTransportUnavailableError("Unversioned multi-window transfer")
++        if sum(sizes[sid] for sid in ids) > MAX_BATCH_BYTES:
++            raise MemoryError("RTensor output exceeds the configured group budget")
++        tensors = [
++            torch.empty(shape, dtype=dtype, device="cpu") for dtype, shape in shapes
+         ]
+-        await asyncio.to_thread(_consume, offer, result)
++        return cls(versions, tensors, total)
++
++    def validate(
++        self, offer: WindowOffer, shapes: list[tuple[torch.dtype, list[int]]]
++    ) -> None:
++        if self.versions != offer.get("versions"):
++            raise RTensorTransportUnavailableError(
++                "Shard version changed during transfer"
++            )
++        if shapes != [(t.dtype, list(t.shape)) for t in self.tensors]:
++            raise RTensorTransportUnavailableError("Metadata changed during transfer")
++
++    def restore(self, ids: list[str], unique: list[str]) -> list[torch.Tensor]:
++        # Ordinary fetches must preserve independent storage for duplicate IDs.
++        received = dict(zip(unique, self.tensors, strict=True))
++        used = set()
++        result = []
++        for sid in ids:
++            value = received[sid]
++            result.append(value.clone() if sid in used else value)
++            used.add(sid)
++        return result
++
++
++class BusyReply(Exception):
++    pass
++
++
++async def _resolve(session, url, headers, payload):
++    try:
+         async with session.post(
+-            base + "/release",
+-            json={"lease": offer["lease"]},
++            url + "/resolve",
++            json=payload,
+             headers=headers,
+             timeout=TIMEOUT_S,
+             allow_redirects=False,
+-        ):
+-            pass
+-        return result
++        ) as response:
++            if response.status == 503 and response.headers.get("Retry-After") == "0":
++                raise BusyReply()
++            if response.status != 200:
++                raise RTensorTransportUnavailableError(f"resolve_{response.status}")
++            offer = await response.json()
++    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as exc:
++        raise RTensorTransportUnavailableError("resolve failed") from exc
++    _validate_identity(offer, payload["mode"], payload["shard_ids"], payload["offset"])
++    return offer
++
++
++def _return_after_copy(future, permit):
++    try:
++        if not future.cancelled():
++            future.exception()
++    finally:
++        permit.release()
+
+
+-async def fetch_many(
+-    session: aiohttp.ClientSession, refs: list[tuple[str, str]]
+-) -> list[torch.Tensor]:
+-    """Return one tensor for each (worker address, shard ID)."""
+-    return [(await fetch(session, addr, [sid]))[0] for addr, sid in refs]
++async def fetch(session, node_addr, ids):
++    peer, _ = _host_port(node_addr)
++    mode = _mode(peer)
++    unique = list(dict.fromkeys(ids))
++    url = f"http://{node_addr}/data/rdma"
++    headers = {AUTH_HEADER: job_token()}
++    batch = None
++    offset = 0
++    while True:
++        request = dict(
++            shard_ids=unique,
++            mode=mode,
++            offset=offset,
++            capacity=runtime.imports.capacity,
++        )
++        if batch is not None:
++            request["versions"] = batch.versions
++        for attempt in range(3):
++            permit = await runtime.take_turn(mode)
++            try:
++                offer = await _resolve(session, url, headers, request)
++                break
++            except BusyReply:
++                permit.release()
++                if attempt == 2:
++                    raise RTensorTransportUnavailableError("Producer busy") from None
++                await asyncio.sleep(0.01 * (attempt + 1))
++            except BaseException:
++                permit.release()
++                raise
++        try:
++            acknowledge = True
++            try:
++                shapes = _validate_metadata(offer, peer, mode, unique, offset)
++                if batch is None:
++                    batch = Batch.allocate(ids, unique, shapes, offer)
++                else:
++                    batch.validate(offer, shapes)
++                copy = asyncio.get_running_loop().run_in_executor(
++                    None, _consume, offer, batch.tensors
++                )
++                try:
++                    await asyncio.shield(copy)
++                except asyncio.CancelledError:
++                    acknowledge = False
++                    # A cancelled coroutine can leave the native operation running.
++                    copy.add_done_callback(
++                        lambda f, held=permit: _return_after_copy(f, held)
++                    )
++                    permit = None
++                    raise
++                except ReadUncertain as exc:
++                    acknowledge = False
++                    raise exc.__cause__ from None
++            finally:
++                if acknowledge:
++                    if await _release(session, url, headers, offer["lease"]):
++                        runtime.record("ack", 0)
++            offset += offer["length"]
++            runtime.record(mode, offer["length"])
++        finally:
++            if permit is not None:
++                permit.release()
++        if offset == batch.total:
++            return await asyncio.to_thread(batch.restore, ids, unique)
++
++
++async def fetch_many(session, refs):
++    groups = {}
++    for idx, (peer, sid) in enumerate(refs):
++        groups.setdefault(peer, []).append((idx, sid))
++    result = [None] * len(refs)
++
++    async def pull(peer, items):
++        tensors = await fetch(session, peer, [sid for _, sid in items])
++        for (idx, _), tensor in zip(items, tensors, strict=True):
++            result[idx] = tensor
++
++    tasks = [asyncio.create_task(pull(peer, items)) for peer, items in groups.items()]
++    try:
++        await asyncio.gather(*tasks)
++    finally:
++        for task in tasks:
++            if not task.done():
++                task.cancel()
++        await asyncio.gather(*tasks, return_exceptions=True)
++    return result
+--- a/areal/infra/rpc/node_shared_vision.py
++++ b/areal/infra/rpc/node_shared_vision.py
+@@ -1,31 +1,350 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""Training-side distribution of CPU multimodal inputs. See protocol.md."""
++"""Group-scoped CPU vision distribution with a transactional one-batch cache."""
+
+ from __future__ import annotations
+
++import hashlib
++import mmap
++import os
++import tempfile
+ from collections.abc import Callable
++from dataclasses import dataclass
++
++import numpy as np
++import torch
++import torch.distributed as dist
+
+ BLOCK_BYTES = 4096
+ MESSAGE_BYTES = 65536
++HEADER = 64
+
+
+-class NodeSharedVisionTransport:
+-    """The compatibility path broadcasts even the largest image to every rank."""
++@dataclass(frozen=True)
++class _View:
++    index: int
++    slot: int
++    shape: tuple
++    stride: tuple
++    offset: int
++    dtype: torch.dtype
++
++
++def _walk(value, visit, vision=False):
++    if isinstance(value, dict):
++        return {
++            k: _walk(
++                v,
++                visit,
++                vision or (isinstance(k, str) and k.startswith("multi_modal_input")),
++            )
++            for k, v in value.items()
++        }
++    if isinstance(value, (tuple, list)):
++        items = [_walk(v, visit, vision) for v in value]
++        if hasattr(value, "_fields"):
++            return type(value)(*items)
++        return type(value)(items)
++    return visit(value, vision)
++
++
++def _addresses(t, base):
++    # One bit per physical element. Doubling handles overlapping as well
++    # as zero strides without expanding a repeated logical dimension.
++    bits = 1
++    for n, s in sorted(zip(t.shape, t.stride()), key=lambda p: p[1]):
++        if s == 0 or n == 1:
++            continue
++        block = bits
++        done = 0
++        step = 1
++        bits = 0
++        while n:
++            if n & 1:
++                bits |= block << (done * s)
++                done += step
++            n >>= 1
++            if n:
++                block |= block << (step * s)
++                step *= 2
++    return bits << (t.storage_offset() - base)
++
++
++def _selection(layout):
++    _, width, length, mask = layout
++    if mask is None:
++        return slice(None)
++    indices = np.unpackbits(
++        np.frombuffer(mask, dtype=np.uint8), bitorder="little", count=length
++    )
++    return np.repeat(indices.view(np.bool_), width)
++
++
++def _hashes(buf):
++    return tuple(
++        hashlib.sha256(buf[i : i + BLOCK_BYTES]).digest()
++        for i in range(0, len(buf), BLOCK_BYTES)
++    )
++
++
++def _extract(data):
++    slots = {}
++    groups = []
++    ids = {}
++
++    def extract(t, vision):
++        if not (
++            vision
++            and isinstance(t, torch.Tensor)
++            and t.layout == torch.strided
++            and t.device.type == "cpu"
++            and t.numel()
++            and not t.requires_grad
++            and t.dtype in (torch.float16, torch.float32, torch.float64, torch.bfloat16)
++        ):
++            return t
++        key = t.untyped_storage()._cdata
++        if key not in slots:
++            slots[key] = len(groups)
++            groups.append([])
++        slot = slots[key]
++        if id(t) not in ids:
++            groups[slot].append(t)
++            ids[id(t)] = len(ids)
++        return _View(
++            ids[id(t)], slot, tuple(t.shape), t.stride(), t.storage_offset(), t.dtype
++        )
++
++    tree = _walk(data, extract)
++    info = []
++    streams = []
++    for group in groups:
++        first = group[0]
++        width = first.element_size()
++        start = min(t.storage_offset() for t in group)
++        bits = 0
++        for t in group:
++            bits |= _addresses(t, start)
++        length = bits.bit_length()
++        mask = (
++            None
++            if bits.bit_count() == length
++            else bits.to_bytes((length + 7) // 8, "little")
++        )
++        layout = (first.dtype, width, length, mask)
++        raw = torch.empty(0, dtype=torch.uint8).set_(
++            first.untyped_storage(), start * width, (length * width,), (1,)
++        )
++        stream = raw.numpy()[_selection(layout)]
++        streams.append(stream)
++        info.append((layout, start, _hashes(stream)))
++    return tree, info, streams
++
++
++def _restore(tree, info, local):
++    views = {}
++
++    def restore(ref, vision):
++        if not isinstance(ref, _View):
++            return ref
++        if ref.index not in views:
++            storage = local[ref.slot].view(ref.dtype)
++            views[ref.index] = storage.as_strided(
++                ref.shape, ref.stride, ref.offset - info[ref.slot][1]
++            )
++        return views[ref.index]
++
++    return _walk(tree, restore)
++
+
++def _gather(group, value):
++    answers = [None] * dist.get_world_size(group)
++    dist.all_gather_object(answers, value, group=group)
++    return answers
++
++
++def _agree(group, error):
++    failures = [e for e in _gather(group, error) if e is not None]
++    if failures:
++        raise RuntimeError("Vision batch aborted: " + str(failures))
++
++
++def _create(directory, size, paths):
++    fd, path = tempfile.mkstemp(dir=directory, prefix="vision-")
++    paths.append(path)
++    try:
++        tag = os.urandom(HEADER)
++        os.ftruncate(fd, size + HEADER)
++        if os.write(fd, tag) != HEADER:
++            raise OSError("Short write")
++        return os.path.basename(path), tag
++    finally:
++        os.close(fd)
++
++
++def _attach(directory, entry, size):
++    name, tag = entry
++    fd = os.open(os.path.join(directory, name), os.O_RDWR | os.O_NOFOLLOW)
++    try:
++        if os.fstat(fd).st_size != size + HEADER or os.pread(fd, HEADER, 0) != tag:
++            raise ValueError("Mismatched vision mapping")
++        mapping = mmap.mmap(fd, size + HEADER, access=mmap.ACCESS_WRITE)
++    finally:
++        os.close(fd)
++    return torch.frombuffer(mapping, dtype=torch.uint8, count=size, offset=HEADER)
++
++
++def _allocate(directory, group, ranks, leader, info):
++    sizes = [layout[1] * layout[2] for layout, _, _ in info]
++    paths = []
++    try:
++        entries = error = None
++        if dist.get_rank() == leader:
++            try:
++                entries = [_create(directory, n, paths) for n in sizes]
++            except Exception as exc:
++                error = str(exc)
++        _agree(group, error)
++        entries = _gather(group, entries)[ranks.index(leader)]
++        try:
++            local = [
++                _attach(directory, entry, n)
++                for entry, n in zip(entries, sizes, strict=True)
++            ]
++        except Exception as exc:
++            error = str(exc)
++        _agree(group, error)
++        return local
++    finally:
++        for path in paths:
++            os.unlink(path)
++
++
++def _dirty(previous, info):
++    result = []
++    for i, (layout, _, digests) in enumerate(info):
++        prior = previous[i][2] if i < len(previous) and previous[i][0] == layout else ()
++        result.append(
++            tuple(k for k, h in enumerate(digests) if not prior or h != prior[k])
++        )
++    return result
++
++
++def _pieces(streams, changes):
++    for buf, blocks in zip(streams, changes, strict=True):
++        for k in blocks:
++            yield buf[k * BLOCK_BYTES : (k + 1) * BLOCK_BYTES]
++
++
++def _transfer(parts, peer, group, sending):
++    # Pack across crop, storage and block boundaries into a single reusable buffer.
++    buf = torch.empty(MESSAGE_BYTES, dtype=torch.uint8)
++    pending = []
++    used = 0
++
++    def flush():
++        if sending:
++            for target, part in pending:
++                target[:] = part
++            dist.send(buf[:used], dst=peer, group=group)
++        else:
++            dist.recv(buf[:used], src=peer, group=group)
++            for target, part in pending:
++                part[:] = target
++
++    for part in parts:
++        while len(part):
++            n = min(len(part), MESSAGE_BYTES - used)
++            pending.append((buf[used : used + n].numpy(), part[:n]))
++            used += n
++            part = part[n:]
++            if used == MESSAGE_BYTES:
++                flush()
++                pending.clear()
++                used = 0
++    if used:
++        flush()
++
++
++class NodeSharedVisionTransport:
+     def __init__(
+         self, broadcast_container: Callable, *, node_name: str, directory: str
+     ):
+         self.broadcast_container = broadcast_container
+         self.node_name = node_name
+         self.directory = directory
++        self.cache = {}
+
+     def invalidate(self, group=None):
+-        """Drop this rank's previous vision batch in this parent group."""
++        self.cache.pop(group if group is not None else dist.group.WORLD, None)
+
+     def __call__(self, data, src_rank=0, group=None, *, preserve_tensor_aliases=False):
+-        return self.broadcast_container(
+-            data,
+-            src_rank=src_rank,
+-            group=group,
+-            preserve_tensor_aliases=preserve_tensor_aliases,
++        def ordinary(value):
++            return self.broadcast_container(
++                value,
++                src_rank=src_rank,
++                group=group,
++                preserve_tensor_aliases=preserve_tensor_aliases,
++            )
++
++        if not preserve_tensor_aliases or dist.get_backend(group) != "gloo":
++            return ordinary(data)
++        rank = dist.get_rank()
++        tree, info, streams = _extract(data) if rank == src_rank else (None, None, None)
++        descriptors = [info]
++        dist.broadcast_object_list(descriptors, src=src_rank, group=group)
++        info = descriptors[0]
++        if not info:
++            return ordinary(data)
++        tree = ordinary(tree)
++        key = group if group is not None else dist.group.WORLD
++        ranks = dist.get_process_group_ranks(key)
++        prev, cached = self.cache.get(key, ([], []))
++        states = _gather(group, (self.node_name, bool(prev)))
++        nodes = {}
++        for r, (node, _) in zip(ranks, states, strict=True):
++            nodes.setdefault(node, []).append(r)
++        leaders = {
++            node: src_rank if src_rank in members else members[0]
++            for node, members in nodes.items()
++        }
++        leader = leaders[self.node_name]
++        local = _allocate(self.directory, group, ranks, leader, info)
++        # A rank which evicted locally still needs the previous manifest in
++        # order to schedule sends to the other, warm nodes.
++        warm_rank = next(
++            (r for r, (_, present) in zip(ranks, states, strict=True) if present), None
++        )
++        previous = [prev if rank == warm_rank else None]
++        if warm_rank is not None:
++            dist.broadcast_object_list(previous, src=warm_rank, group=group)
++        common = previous[0] or []
++        cold = _dirty([], info)
++        warm = _dirty(common, info)
++        for node, dest in leaders.items():
++            if dest == src_rank:
++                continue
++            hit = all(states[ranks.index(r)][1] for r in nodes[node])
++            changes = warm if hit else cold
++            if rank == src_rank:
++                _transfer(_pieces(streams, changes), dest, group, True)
++            elif rank == dest:
++                streams = []
++                for i, (layout, _, _) in enumerate(info):
++                    selection = _selection(layout)
++                    if hit and i < len(prev) and prev[i][0] == layout:
++                        streams.append(cached[i].numpy()[selection].copy())
++                    else:
++                        streams.append(local[i].numpy()[selection])
++                _transfer(_pieces(streams, changes), src_rank, group, False)
++        if rank == leader:
++            for dest, buf, (layout, _, _) in zip(local, streams, info, strict=True):
++                dest.numpy()[_selection(layout)] = buf
++        dist.barrier(group=group)
++        bad = any(
++            _hashes(t.numpy()[_selection(layout)]) != digests
++            for t, (layout, _, digests) in zip(local, info, strict=True)
+         )
++        _agree(group, "Invalid vision bytes" if bad else None)
++        result = _restore(tree, info, local)
++        self.cache[key] = info, local
++        return result
