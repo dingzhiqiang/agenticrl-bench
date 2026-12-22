@@ -1,6 +1,6 @@
 --- a/areal/infra/rpc/rdma_tensor_batch.py
 +++ b/areal/infra/rpc/rdma_tensor_batch.py
-@@ -12,8 +12,10 @@
+@@ -12,14 +12,17 @@
  import hashlib
  import hmac
  import logging
@@ -11,7 +11,36 @@
  import threading
  import time
  import uuid
-@@ -288,43 +290,114 @@
+ import zlib
+ from collections import Counter, deque
+ from collections.abc import AsyncIterator, Iterator
++from concurrent.futures import ThreadPoolExecutor
+ from contextlib import asynccontextmanager, contextmanager
+ from dataclasses import dataclass
+ from functools import cached_property, lru_cache
+@@ -211,7 +214,20 @@
+         slot = self.take()
+         try:
+             yield slot
+-        finally:
++        except ReadUncertain:
++            # A late DMA completion can overwrite a future import, even when
++            # the producer still holds its export. Retire both ends safely.
++            try:
++                slot.close()
++            except Exception:
++                logger.exception("Quarantined a native import")
++            else:
++                self.put(slot)
++            raise
++        except BaseException:
++            self.put(slot)
++            raise
++        else:
+             self.put(slot)
+
+
+@@ -288,43 +304,115 @@
          self.rdma = SlotPool(capacity // 2, count)
          self.shm = threading.BoundedSemaphore(count)
 
@@ -82,8 +111,9 @@
 +        path = None
 +        try:
 +            if length and mode == "shm":
-+                path = _shm_path(lease)
-+                fd = os.open(path, os.O_EXCL | os.O_CREAT | os.O_RDWR, 0o600)
++                candidate = _shm_path(lease)
++                fd = os.open(candidate, os.O_EXCL | os.O_CREAT | os.O_RDWR, 0o600)
++                path = candidate
 +                try:
 +                    os.posix_fallocate(fd, 0, length)
 +                    with mmap.mmap(fd, length) as region:
@@ -148,16 +178,29 @@
          return True
 
 
-@@ -338,6 +411,8 @@
+@@ -338,6 +426,12 @@
              name: threading.BoundedSemaphore(limit)
              for name, limit in (("rdma", 6), ("shm", 2), ("http", 2))
          }
 +        self._wait = {name: deque() for name in self.admission}
 +        self._queue_lock = threading.Lock()
++        self.copies = {
++            mode: ThreadPoolExecutor(max_workers=count, thread_name_prefix=mode)
++            for mode in ("rdma", "shm")
++        }
          self._stats: Counter[str] = Counter()
          self._stats_lock = threading.Lock()
 
-@@ -381,15 +456,31 @@
+@@ -357,6 +451,8 @@
+         return _token(self.settings.token_file)
+
+     def shutdown(self) -> None:
++        for pool in self.copies.values():
++            pool.shutdown(wait=True)
+         with self.exports.lock:
+             leases = list(self.exports.live)
+         for lease in leases:
+@@ -381,15 +477,31 @@
              if reason:
                  self._stats["fallback_" + reason] += 1
 
@@ -193,7 +236,7 @@
 
 
  runtime = RTensorTransport()
-@@ -414,6 +505,69 @@
+@@ -414,6 +526,69 @@
      return "shm" if peer == local_ip() else "rdma"
 
 
@@ -263,7 +306,7 @@
  def _consume(offer: WindowOffer, tensors: list[torch.Tensor]) -> ReadTimings:
      length = offer["length"]
      if not length:
-@@ -448,42 +602,200 @@
+@@ -448,42 +623,202 @@
          return ReadTimings(time.monotonic() - start, *copy(slot.region))
 
 
@@ -394,14 +437,6 @@
 +        raise RTensorTransportUnavailableError("resolve failed") from exc
 +    _validate_identity(offer, payload["mode"], payload["shard_ids"], payload["offset"])
 +    return offer
-+
-+
-+def _return_after_copy(future, permit):
-+    try:
-+        if not future.cancelled():
-+            future.exception()
-+    finally:
-+        permit.release()
 
 
 -async def fetch_many(
@@ -409,6 +444,14 @@
 -) -> list[torch.Tensor]:
 -    """Return one tensor for each (worker address, shard ID)."""
 -    return [(await fetch(session, addr, [sid]))[0] for addr, sid in refs]
++def _return_after_copy(future, permit):
++    try:
++        if not future.cancelled():
++            future.exception()
++    finally:
++        permit.release()
++
++
 +async def fetch(session, node_addr, ids):
 +    peer, _ = _host_port(node_addr)
 +    mode = _mode(peer)
@@ -448,7 +491,7 @@
 +                else:
 +                    batch.validate(offer, shapes)
 +                copy = asyncio.get_running_loop().run_in_executor(
-+                    None, _consume, offer, batch.tensors
++                    runtime.copies[mode], _consume, offer, batch.tensors
 +                )
 +                try:
 +                    await asyncio.shield(copy)
@@ -473,7 +516,9 @@
 +            if permit is not None:
 +                permit.release()
 +        if offset == batch.total:
-+            return await asyncio.to_thread(batch.restore, ids, unique)
++            return await asyncio.get_running_loop().run_in_executor(
++                runtime.copies[mode], batch.restore, ids, unique
++            )
 +
 +
 +async def fetch_many(session, refs):
@@ -498,14 +543,16 @@
 +    return result
 --- a/areal/infra/rpc/node_shared_vision.py
 +++ b/areal/infra/rpc/node_shared_vision.py
-@@ -1,31 +1,350 @@
+@@ -1,48 +1,568 @@
  # SPDX-License-Identifier: Apache-2.0
 -"""Training-side distribution of CPU multimodal inputs. See protocol.md."""
 +"""Group-scoped CPU vision distribution with a transactional one-batch cache."""
 
  from __future__ import annotations
 
++import copy
 +import hashlib
++import math
 +import mmap
 +import os
 +import tempfile
@@ -532,6 +579,16 @@
 +    offset: int
 +    dtype: torch.dtype
 +
++    def __reduce__(self):
++        return type(self), (
++            self.index,
++            self.slot,
++            self.shape,
++            self.stride,
++            self.offset,
++            self.dtype,
++        )
++
 +
 +def _walk(value, visit, vision=False):
 +    if isinstance(value, dict):
@@ -555,7 +612,7 @@
 +    # One bit per physical element. Doubling handles overlapping as well
 +    # as zero strides without expanding a repeated logical dimension.
 +    bits = 1
-+    for n, s in sorted(zip(t.shape, t.stride()), key=lambda p: p[1]):
++    for n, s in sorted(zip(t.shape, t.stride), key=lambda p: p[1]):
 +        if s == 0 or n == 1:
 +            continue
 +        block = bits
@@ -570,30 +627,115 @@
 +            if n:
 +                block |= block << (step * s)
 +                step *= 2
-+    return bits << (t.storage_offset() - base)
++    return bits << (t.offset - base)
 +
 +
-+def _selection(layout):
-+    _, width, length, mask = layout
-+    if mask is None:
-+        return slice(None)
-+    indices = np.unpackbits(
-+        np.frombuffer(mask, dtype=np.uint8), bitorder="little", count=length
++def compact_trajectories(rows: list[dict]) -> list[dict]:
++    result = []
++    for row in rows:
++        n = int(row["attention_mask"].sum())
++        memo = {}
++
++        def remember(value, vision):
++            if (
++                vision
++                and isinstance(value, torch.Tensor)
++                and value.is_floating_point()
++                and not value.requires_grad
++            ):
++                memo[id(value)] = value
++            return value
++
++        _walk(row, remember)
++        item = {}
++        for key, value in row.items():
++            if key in ("attention_mask", "input_ids", "loss_mask"):
++                item[key] = value[:, :n].clone()
++            else:
++                item[key] = copy.deepcopy(value, memo)
++        result.append(item)
++    return result
++
+
++@dataclass(frozen=True)
++class _Layout:
++    dtype: torch.dtype
++    width: int
++    length: int
++    mask: bytes | None
++
++    @property
++    def span(self):
++        return self.width * self.length
++
++    def blocks(self):
++        # Yield physical indices for a BLOCK_BYTES chunk of the logical
++        # wire stream. Keep the sparse index working set tile-sized.
++        if self.mask is None:
++            for i in range(0, self.span, BLOCK_BYTES):
++                yield slice(i, min(i + BLOCK_BYTES, self.span))
++            return
++        bits = np.frombuffer(self.mask, np.uint8)
++        carry = np.empty(0, dtype=np.int64)
++        for i in range(0, len(bits), 512):
++            used = np.unpackbits(bits[i : i + 512], bitorder="little")
++            ids = np.flatnonzero(np.repeat(used, self.width)) + 8 * i * self.width
++            chunk = np.concatenate((carry, ids))
++            end = len(chunk) // BLOCK_BYTES * BLOCK_BYTES
++            for j in range(0, end, BLOCK_BYTES):
++                yield chunk[j : j + BLOCK_BYTES]
++            carry = chunk[end:].copy()
++        if len(carry):
++            yield carry
++
++
++def _layout(views):
++    start = min(t.offset for t in views)
++    last = max(
++        t.offset + sum((n - 1) * s for n, s in zip(t.shape, t.stride)) for t in views
 +    )
-+    return np.repeat(indices.view(np.bool_), width)
-+
-+
-+def _hashes(buf):
-+    return tuple(
-+        hashlib.sha256(buf[i : i + BLOCK_BYTES]).digest()
-+        for i in range(0, len(buf), BLOCK_BYTES)
++    length = last - start + 1
++    dtype = views[0].dtype
++    width = torch.empty((), dtype=dtype).element_size()
++    # Avoid a bitmap for a dense span, including dense permutations.
++    for t in views:
++        covered = 1
++        for n, stride in sorted(zip(t.shape, t.stride), key=lambda p: p[1]):
++            if stride > covered and n > 1:
++                break
++            covered += (n - 1) * stride
++        if covered == length:
++            return _Layout(dtype, width, length, None), start
++    bits = 0
++    for t in views:
++        bits |= _addresses(t, start)
++    mask = (
++        None
++        if bits.bit_count() == length
++        else bits.to_bytes((length + 7) // 8, "little")
 +    )
++    return _Layout(dtype, width, length, mask), start
++
++
++def _hashes(layout, arr):
++    return tuple(hashlib.sha256(arr[sel]).digest() for sel in layout.blocks())
++
++
++def _dirty(old, current):
++    if not old:
++        return None
++    bitmap = bytearray((len(current) + 7) // 8)
++    for k, value in enumerate(current):
++        if value != old[k]:
++            bitmap[k // 8] |= 1 << (k % 8)
++    return bytes(bitmap)
 +
 +
 +def _extract(data):
 +    slots = {}
 +    groups = []
 +    ids = {}
++    sources = []
 +
 +    def extract(t, vision):
 +        if not (
@@ -610,38 +752,99 @@
 +        if key not in slots:
 +            slots[key] = len(groups)
 +            groups.append([])
++            sources.append(t)
 +        slot = slots[key]
 +        if id(t) not in ids:
-+            groups[slot].append(t)
 +            ids[id(t)] = len(ids)
-+        return _View(
++        ref = _View(
 +            ids[id(t)], slot, tuple(t.shape), t.stride(), t.storage_offset(), t.dtype
 +        )
 +
++        if ref not in groups[slot]:
++            groups[slot].append(ref)
++        return ref
++
 +    tree = _walk(data, extract)
-+    info = []
-+    streams = []
-+    for group in groups:
-+        first = group[0]
-+        width = first.element_size()
-+        start = min(t.storage_offset() for t in group)
-+        bits = 0
-+        for t in group:
-+            bits |= _addresses(t, start)
-+        length = bits.bit_length()
-+        mask = (
-+            None
-+            if bits.bit_count() == length
-+            else bits.to_bytes((length + 7) // 8, "little")
-+        )
-+        layout = (first.dtype, width, length, mask)
-+        raw = torch.empty(0, dtype=torch.uint8).set_(
-+            first.untyped_storage(), start * width, (length * width,), (1,)
-+        )
-+        stream = raw.numpy()[_selection(layout)]
-+        streams.append(stream)
-+        info.append((layout, start, _hashes(stream)))
-+    return tree, info, streams
++
++    return tree, groups, sources
++
++
++def _identical(views, layout, start, raw, previous):
++    # Compare physical bytes, including signed zero and NaN payloads. A
++    # single void element lets NumPy compare a dense span without creating
++    # an equally large boolean mask.
++    if layout.mask is None:
++        dtype = np.dtype((np.void, layout.span))
++        return np.array_equal(raw.view(dtype), previous.view(dtype))
++
++    # Check just the visible crops. Collapse broadcast axes. Fall back
++    # to the bounded block path for pathological overlapping geometries.
++    for view in views:
++        shape = tuple(n if stride else 1 for n, stride in zip(view.shape, view.stride))
++        if math.prod(shape) > layout.length:
++            return False
++
++        def read(buffer):
++            return np.ndarray(
++                shape,
++                dtype=f"u{layout.width}",
++                buffer=buffer,
++                offset=(view.offset - start) * layout.width,
++                strides=tuple(step * layout.width for step in view.stride),
++            )
++
++        a, b = read(raw), read(previous)
++        if a.size > 2**22:
++            # Avoid allocating a whole-image equality mask.
++            for left, right in np.nditer(
++                [a, b], flags=["external_loop", "buffered"], buffersize=65536
++            ):
++                if not np.array_equal(left, right):
++                    return False
++        elif not np.array_equal(a, b):
++            return False
++    return True
++
++
++def _layouts(groups, old_groups, prev):
++    return [
++        prev[i] if i < len(old_groups) and views == old_groups[i] else _layout(views)
++        for i, views in enumerate(groups)
++    ]
++
++
++def _plan(data, prev, cached, old_groups, old_checks, retired):
++    tree, groups, sources = _extract(data)
++    layouts = _layouts(groups, old_groups, prev)
++    arrays = []
++    changes = []
++    checks = []
++    hashes = []
++    for i, ((layout, start), t) in enumerate(zip(layouts, sources, strict=True)):
++        raw = t.as_strided((layout.length,), (1,), start).view(torch.uint8).numpy()
++        arrays.append(raw)
++        if (
++            i < len(cached)
++            and prev[i][0] == layout
++            and _identical(groups[i], layout, start, raw, cached[i].numpy())
++        ):
++            hashes.append(None)
++            changes.append(b"")
++            checks.append(old_checks[i])
++            continue
++        current = _hashes(layout, raw)
++        hashes.append(current)
++        checks.append(hashlib.sha256(b"".join(current)).digest())
++        if i < len(prev) and prev[i][0] == layout:
++            if cached and layout.span <= BLOCK_BYTES and layout.mask is None:
++                # A single dense block has already failed the byte comparison.
++                changes.append(None)
++                continue
++            old = _hashes(layout, cached[i].numpy()) if cached else retired[i]
++            changes.append(_dirty(old, current))
++        else:
++            changes.append(None)
++    return tree, layouts, arrays, hashes, (groups, changes, checks)
 +
 +
 +def _restore(tree, info, local):
@@ -659,7 +862,7 @@
 +
 +    return _walk(tree, restore)
 +
-
++
 +def _gather(group, value):
 +    answers = [None] * dist.get_world_size(group)
 +    dist.all_gather_object(answers, value, group=group)
@@ -694,26 +897,65 @@
 +        mapping = mmap.mmap(fd, size + HEADER, access=mmap.ACCESS_WRITE)
 +    finally:
 +        os.close(fd)
-+    return torch.frombuffer(mapping, dtype=torch.uint8, count=size, offset=HEADER)
++    return mapping
 +
 +
-+def _allocate(directory, group, ranks, leader, info):
-+    sizes = [layout[1] * layout[2] for layout, _, _ in info]
++def _allocate(directory, group, ranks, leader, info, cached, reuse, arrays):
 +    paths = []
 +    try:
++        # Coalesce small observation tensors while keeping independent
++        # PyTorch storages. A partial reuse can pin at most one extra page.
++        chunks = []
++        placements = {}
++        tail = None
++        for i, (layout, _) in enumerate(info):
++            if reuse[i]:
++                continue
++            size = layout.span
++            if size > BLOCK_BYTES - HEADER:
++                placements[i] = len(chunks), 0
++                chunks.append(size)
++            else:
++                if tail is None or chunks[tail] + size > BLOCK_BYTES - HEADER:
++                    tail = len(chunks)
++                    chunks.append(0)
++                placements[i] = tail, chunks[tail]
++                chunks[tail] += (size + 7) & ~7
 +        entries = error = None
 +        if dist.get_rank() == leader:
 +            try:
-+                entries = [_create(directory, n, paths) for n in sizes]
++                entries = [_create(directory, size, paths) for size in chunks]
 +            except Exception as exc:
 +                error = str(exc)
-+        _agree(group, error)
-+        entries = _gather(group, entries)[ranks.index(leader)]
++        proposals = _gather(group, (entries, error))
++        if any(problem is not None for _, problem in proposals):
++            raise RuntimeError("Vision creation failed")
++        entries = proposals[ranks.index(leader)][0]
 +        try:
-+            local = [
-+                _attach(directory, entry, n)
-+                for entry, n in zip(entries, sizes, strict=True)
++            local = []
++            regions = [
++                _attach(directory, entry, size)
++                for entry, size in zip(entries, chunks, strict=True)
 +            ]
++            for i, (layout, _) in enumerate(info):
++                if reuse[i]:
++                    local.append(cached[i])
++                    continue
++                region, offset = placements[i]
++                t = torch.frombuffer(
++                    regions[region],
++                    dtype=torch.uint8,
++                    count=layout.span,
++                    offset=HEADER + offset,
++                )
++                local.append(t)
++                if arrays:
++                    dest = t.numpy()
++                    if layout.mask is None:
++                        np.copyto(dest, arrays[i])
++                    else:
++                        for sel in layout.blocks():
++                            dest[sel] = arrays[i][sel]
 +        except Exception as exc:
 +            error = str(exc)
 +        _agree(group, error)
@@ -723,48 +965,47 @@
 +            os.unlink(path)
 +
 +
-+def _dirty(previous, info):
-+    result = []
-+    for i, (layout, _, digests) in enumerate(info):
-+        prior = previous[i][2] if i < len(previous) and previous[i][0] == layout else ()
-+        result.append(
-+            tuple(k for k, h in enumerate(digests) if not prior or h != prior[k])
-+        )
-+    return result
-+
-+
-+def _pieces(streams, changes):
-+    for buf, blocks in zip(streams, changes, strict=True):
-+        for k in blocks:
-+            yield buf[k * BLOCK_BYTES : (k + 1) * BLOCK_BYTES]
-+
-+
-+def _transfer(parts, peer, group, sending):
-+    # Pack across crop, storage and block boundaries into a single reusable buffer.
++def _transfer(info, local, changes, peer, group, sending):
++    # Queue file offsets, not references to entire packed image copies.
 +    buf = torch.empty(MESSAGE_BYTES, dtype=torch.uint8)
 +    pending = []
 +    used = 0
 +
 +    def flush():
 +        if sending:
-+            for target, part in pending:
-+                target[:] = part
 +            dist.send(buf[:used], dst=peer, group=group)
 +        else:
 +            dist.recv(buf[:used], src=peer, group=group)
-+            for target, part in pending:
-+                part[:] = target
++            for array, key, view in pending:
++                array[key] = view
++            pending.clear()
 +
-+    for part in parts:
-+        while len(part):
-+            n = min(len(part), MESSAGE_BYTES - used)
-+            pending.append((buf[used : used + n].numpy(), part[:n]))
-+            used += n
-+            part = part[n:]
-+            if used == MESSAGE_BYTES:
-+                flush()
-+                pending.clear()
-+                used = 0
++    for (layout, _), tensor, dirty in zip(info, local, changes, strict=True):
++        if dirty is not None and not any(dirty):
++            continue
++        data = tensor.numpy()
++        for k, sel in enumerate(layout.blocks()):
++            if dirty is not None and not (dirty[k // 8] & (1 << (k % 8))):
++                continue
++            size = (sel.stop - sel.start) if isinstance(sel, slice) else len(sel)
++            pos = 0
++            while pos < size:
++                n = min(size - pos, MESSAGE_BYTES - used)
++                key = (
++                    slice(sel.start + pos, sel.start + pos + n)
++                    if isinstance(sel, slice)
++                    else sel[pos : pos + n]
++                )
++                view = buf[used : used + n].numpy()
++                if sending:
++                    view[:] = data[key]
++                else:
++                    pending.append((data, key, view))
++                pos += n
++                used += n
++                if used == MESSAGE_BYTES:
++                    flush()
++                    used = 0
 +    if used:
 +        flush()
 +
@@ -780,7 +1021,17 @@
 
      def invalidate(self, group=None):
 -        """Drop this rank's previous vision batch in this parent group."""
-+        self.cache.pop(group if group is not None else dist.group.WORLD, None)
++        key = group if group is not None else dist.group.WORLD
++        if key in self.cache:
++            info, tensors, groups, checks, _ = self.cache[key]
++            if tensors:
++                # Evict every mapping. Retain just the previous stream's
++                # index so this rank can become a source for still-warm peers.
++                retired = [
++                    _hashes(layout, t.numpy())
++                    for (layout, _), t in zip(info, tensors, strict=True)
++                ]
++                self.cache[key] = info, [], groups, checks, retired
 
      def __call__(self, data, src_rank=0, group=None, *, preserve_tensor_aliases=False):
 -        return self.broadcast_container(
@@ -799,62 +1050,90 @@
 +        if not preserve_tensor_aliases or dist.get_backend(group) != "gloo":
 +            return ordinary(data)
 +        rank = dist.get_rank()
-+        tree, info, streams = _extract(data) if rank == src_rank else (None, None, None)
-+        descriptors = [info]
-+        dist.broadcast_object_list(descriptors, src=src_rank, group=group)
-+        info = descriptors[0]
-+        if not info:
-+            return ordinary(data)
-+        tree = ordinary(tree)
++
 +        key = group if group is not None else dist.group.WORLD
 +        ranks = dist.get_process_group_ranks(key)
-+        prev, cached = self.cache.get(key, ([], []))
-+        states = _gather(group, (self.node_name, bool(prev)))
++        prev, cached, old_groups, old_checks, retired = self.cache.get(
++            key, ([], [], [], [], [])
+         )
+-
+-
+-def compact_trajectories(rows: list[dict]) -> list[dict]:
+-    """Trim padding before actor distribution. Input token tensors have shape [1, T]."""
+-    import copy
+-
+-    result = []
+-    for row in rows:
+-        n = int(row["attention_mask"].sum())
+-        item = {
+-            k: v[:, :n].clone()
+-            if k in ("attention_mask", "input_ids", "loss_mask")
+-            else copy.deepcopy(v)
+-            for k, v in row.items()
++        tree = arrays = manifest = None
++        if rank == src_rank:
++            tree, info, arrays, hashes, manifest = _plan(
++                data, prev, cached, old_groups, old_checks, retired
++            )
++        states = _gather(group, (self.node_name, bool(cached), manifest))
++        src_index = ranks.index(src_rank)
++        groups, changes, checks = states[src_index][2]
++        if not groups:
++            return ordinary(data)
++        tree = ordinary(tree)
++        if rank != src_rank:
++            info = _layouts(groups, old_groups, prev)
 +        nodes = {}
-+        for r, (node, _) in zip(ranks, states, strict=True):
++        warm = []
++        for r, (node, present, _) in zip(ranks, states, strict=True):
 +            nodes.setdefault(node, []).append(r)
++            if present:
++                warm.append(r)
 +        leaders = {
 +            node: src_rank if src_rank in members else members[0]
 +            for node, members in nodes.items()
-+        }
+         }
+-        result.append(item)
+-    return result
 +        leader = leaders[self.node_name]
-+        local = _allocate(self.directory, group, ranks, leader, info)
-+        # A rank which evicted locally still needs the previous manifest in
-+        # order to schedule sends to the other, warm nodes.
-+        warm_rank = next(
-+            (r for r, (_, present) in zip(ranks, states, strict=True) if present), None
-+        )
-+        previous = [prev if rank == warm_rank else None]
-+        if warm_rank is not None:
-+            dist.broadcast_object_list(previous, src=warm_rank, group=group)
-+        common = previous[0] or []
-+        cold = _dirty([], info)
-+        warm = _dirty(common, info)
-+        for node, dest in leaders.items():
-+            if dest == src_rank:
-+                continue
-+            hit = all(states[ranks.index(r)][1] for r in nodes[node])
-+            changes = warm if hit else cold
-+            if rank == src_rank:
-+                _transfer(_pieces(streams, changes), dest, group, True)
-+            elif rank == dest:
-+                streams = []
-+                for i, (layout, _, _) in enumerate(info):
-+                    selection = _selection(layout)
-+                    if hit and i < len(prev) and prev[i][0] == layout:
-+                        streams.append(cached[i].numpy()[selection].copy())
-+                    else:
-+                        streams.append(local[i].numpy()[selection])
-+                _transfer(_pieces(streams, changes), src_rank, group, False)
-+        if rank == leader:
-+            for dest, buf, (layout, _, _) in zip(local, streams, info, strict=True):
-+                dest.numpy()[_selection(layout)] = buf
-+        dist.barrier(group=group)
-+        bad = any(
-+            _hashes(t.numpy()[_selection(layout)]) != digests
-+            for t, (layout, _, digests) in zip(local, info, strict=True)
-         )
-+        _agree(group, "Invalid vision bytes" if bad else None)
++        hits = {
++            node: all(r in warm for r in members) for node, members in nodes.items()
++        }
++        same = [mask is not None and not any(mask) for mask in changes]
++        if all(hits.values()) and all(same):
++            local = cached[: len(info)]
++        else:
++            reuse = [hits[self.node_name] and hit for hit in same]
++            local = _allocate(
++                self.directory, group, ranks, leader, info, cached, reuse, arrays
++            )
++            if rank == leader and rank != src_rank and hits[self.node_name]:
++                for i, mask in enumerate(changes):
++                    if not reuse[i] and mask is not None:
++                        local[i].copy_(cached[i])
++            for node, dest in leaders.items():
++                if dest != src_rank and rank in (dest, src_rank):
++                    sending = rank == src_rank
++                    _transfer(
++                        info,
++                        local,
++                        changes if hits[node] else [None] * len(info),
++                        dest if sending else src_rank,
++                        group,
++                        sending,
++                    )
++            bad = False
++            if rank == leader:
++                for i, (layout, _) in enumerate(info):
++                    if (
++                        not reuse[i]
++                        and hashlib.sha256(
++                            b"".join(_hashes(layout, local[i].numpy()))
++                        ).digest()
++                        != checks[i]
++                    ):
++                        bad = True
++            _agree(group, "Invalid vision bytes" if bad else None)
 +        result = _restore(tree, info, local)
-+        self.cache[key] = info, local
++        self.cache[key] = info, local, groups, checks, []
 +        return result

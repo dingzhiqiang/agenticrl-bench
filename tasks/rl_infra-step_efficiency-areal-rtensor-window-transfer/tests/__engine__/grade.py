@@ -11,42 +11,53 @@ import tempfile
 
 
 SCENARIOS = {
-    "worker.packing": (
+    "worker.export": (
         "producer.window_layout",
         "producer.bounded_pack",
         "producer.rollback",
-    ),
-    "worker.leases": (
         "producer.path_isolation",
         "producer.expiry",
         "producer.release_race",
+        "producer.retirement",
     ),
-    "actor.batch": (
+    "actor.snapshot": (
         "consumer.reconstruction",
         "consumer.snapshots",
         "consumer.identity",
         "consumer.output_budget",
+        "live.live_roundtrip",
     ),
     "actor.progress": (
+        "consumer.arbitration",
+        "consumer.executor_isolation",
+    ),
+    "actor.cancellation": ("consumer.fanout", "consumer.cancelled_read"),
+    "actor.completion": (
         "consumer.retries",
         "consumer.uncertain_reads",
-        "consumer.arbitration",
-        "consumer.cancelled_read",
-        "consumer.fanout",
+        "consumer.quarantine",
     ),
-    "rollout.live": ("live.live_roundtrip",),
+    "training.history": (
+        "pressure.compact",
+        "vision.containers",
+        "vision.backing",
+        "pressure.history",
+    ),
+    "training.delta": (
+        "vision.crops",
+        "pressure.sparse",
+        "vision.delta",
+        "pressure.many",
+    ),
+    "training.recovery": (
+        "vision.eviction",
+        "pressure.branches",
+        "vision.mount",
+        "vision.corruption",
+        "pressure.rollback",
+    ),
+    "training.pipeline": ("vision.training", "pressure.trajectories"),
 }
-for name in (
-    "containers",
-    "backing",
-    "crops",
-    "delta",
-    "eviction",
-    "mount",
-    "corruption",
-    "training",
-):
-    SCENARIOS["vision." + name] = ("vision." + name,)
 CASES = tuple(case for checks in SCENARIOS.values() for case in checks)
 
 
@@ -82,8 +93,13 @@ def evaluate(case):
 
 
 if __name__ == "__main__":
+    # Give each measured four-rank workload the full four-CPU allocation.
+    normal = [c for c in CASES if not c.startswith("pressure.")]
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        checks = dict(zip(CASES, pool.map(evaluate, CASES), strict=True))
+        checks = dict(zip(normal, pool.map(evaluate, normal), strict=True))
+    for c in CASES:
+        if c not in checks:
+            checks[c] = evaluate(c)
     cases = {
         name: dict(
             passed=all(checks[c]["passed"] for c in names),

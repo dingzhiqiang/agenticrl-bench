@@ -299,7 +299,10 @@ async def cancelled_read():
             Buffer.hook = None
             unblock.set()
         match(await asyncio.wait_for(blocked, 3), [sample()["a"]])
-        assert all(k != REMOTE for k, _ in wire.acks) and len(wire.acks) == 2
+        # The interrupted read has now definitively completed. An ACK
+        # after completion and expiry without ACK are both safe.
+        assert sorted(k for k, _ in wire.acks if k != REMOTE) == sorted([LOCAL, OTHER])
+        assert wire.acks.count(wire.issued[0]) <= 1
 
 
 async def fanout():
@@ -347,3 +350,66 @@ async def fanout():
                 with raises(Error if fault == "error" else asyncio.CancelledError):
                     await asyncio.wait_for(batch, 4)
             assert drained.is_set(), "failed batch left an RPC behind"
+
+
+async def executor_isolation():
+    """A small RPC executor can be occupied by the registered read."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    with world(64, 1), Wire({LOCAL: sample(), REMOTE: sample()}, limit=64) as wire:
+        began = asyncio.Event()
+        stop = threading.Event()
+
+        def native():
+            loop.call_soon_threadsafe(began.set)
+            assert stop.wait(7), "local progress depended on finishing a remote read"
+
+        Buffer.hook = native
+        task = asyncio.create_task(rt.fetch(wire, REMOTE, ["a"]))
+        try:
+            await wait(began)
+            result = await asyncio.wait_for(rt.fetch(wire, LOCAL, ["b", "b"]), 3)
+            match(result, [sample()["b"]] * 2)
+            assert not stop.is_set() and len(wire.acks) == 1
+        finally:
+            stop.set()
+            Buffer.hook = None
+            await asyncio.wait_for(task, 3)
+
+
+async def quarantine():
+    """A failed native import can still receive DMA after its coroutine ends."""
+    with world(64, 2), Wire({REMOTE: sample(), OTHER: sample()}) as wire:
+        uncertain = set()
+        read = Buffer.read
+        close = Buffer.close
+        posted = []
+
+        def fail_once(slot, *args, **kwargs):
+            assert slot not in uncertain, (
+                "reused a destination with uncertain completion"
+            )
+            posted.append(slot)
+            if len(posted) == 1:
+                uncertain.add(slot)
+                raise TimeoutError("in flight")
+            return read(slot, *args, **kwargs)
+
+        def retire(slot):
+            if slot in uncertain:
+                raise OSError("still in flight")
+            return close(slot)
+
+        with (
+            patch.object(Buffer, "read", fail_once),
+            patch.object(Buffer, "close", retire),
+        ):
+            with raises(TimeoutError):
+                await rt.fetch(wire, REMOTE, ["a"])
+            assert not wire.acks
+            result = await asyncio.wait_for(rt.fetch(wire, OTHER, ["a"]), 3)
+            match(result, [sample()["a"]])
+            assert len(posted) == 2 and posted[0] is not posted[1]
+            assert wire.acks == wire.issued[1:]

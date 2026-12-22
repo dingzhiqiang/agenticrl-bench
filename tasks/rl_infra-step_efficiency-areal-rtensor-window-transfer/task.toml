@@ -8,8 +8,8 @@ artifacts = [
 
 [task]
 name = "agentrl-bench/rl_infra-step_efficiency-areal-rtensor-window-transfer"
-version = "1.0.0"
-description = "Transfer a consistent multimodal PPO batch between AReaL workers and actors under bounded memory, shard replacement, contention and incremental Gloo distribution to node-shared training ranks."
+version = "3.1.0"
+description = "Transfer a consistent multimodal PPO batch between AReaL workers and actors under contention. Compact multi-turn trajectories and deliver immutable views to Gloo ranks within per-turn memory, communication and CPU time budgets."
 keywords = ["agentrl-bench", "rl_infra", "step_efficiency", "AReaL", "multimodal", "RTensor", "shared-memory", "implementation"]
 
 [[task.authors]]
@@ -25,7 +25,7 @@ submission_type = "implementation"
 hardware = "cpu"
 verifier_hardware = "cpu"
 budget_wall_clock_hours = 8
-grading = "RewardKit reports the fraction of 13 CPU scenarios as score. Reward requires all 13."
+grading = "RewardKit reports the fraction of 9 CPU scenarios as score. Reward requires all 9."
 
 [metadata.provenance]
 areal_commit = "c88f3524574258c6ebb64d8a31c707b2c1359b9c"

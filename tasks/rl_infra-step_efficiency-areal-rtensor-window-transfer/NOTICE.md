@@ -20,5 +20,12 @@ turns, explicit cache eviction and recovery from corrupted transfers. Its
 constructor takes the mapping directory directly. These extensions are
 specific to the exercise.
 
+The reduced trajectory compactor reproduces the image alias issue in
+[AReaL #1953](https://github.com/areal-project/AReaL/pull/1953). It trims
+right-padded single-row token inputs. Window and lease scenarios are
+based on [AReaL #2165](https://github.com/areal-project/AReaL/pull/2165).
+Memory, message and CPU budgets are benchmark requirements for the synthetic
+workloads. The benchmark uses an in-process adapter for native transfers.
+
 The workload uses generated tensors. No training data, images, private
 traces, service credentials or model weights are included.

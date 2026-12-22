@@ -195,7 +195,7 @@ class Wire:
                 os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
             ) as f:
                 f.write(payload)
-        elif payload:
+        elif peer != LOCAL:
             address = 100000 + len(self.issued) * 1000
             Buffer.regions[address] = payload
             offer.update(address=address, endpoint=url.hostname + ":4123")

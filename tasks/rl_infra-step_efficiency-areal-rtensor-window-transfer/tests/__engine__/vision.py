@@ -182,7 +182,9 @@ class Actor:
         dist.barrier(group=group)
         if error:
             assert mappings(self.root) <= before, "failed mapping retained"
-        if self.rank == src:
+        # A follower can discover a private mount after its leader has
+        # already started streaming. The group must still roll back.
+        if self.rank == src and error not in ("private", "setup"):
             payloads = defaultdict(list)
             for node, data in tap.sent:
                 payloads[node].append(data)
@@ -441,6 +443,63 @@ def corruption(actor, group):
     match([actor.run({KEY: x}, src, fanout(src, raw(x)))[KEY]], [x])
 
 
+async def collect_turn(session, address):
+    """A local image fault must not stall the other rollout workers."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from fixtures import Wire
+
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    opening = asyncio.Event()
+    proceed = threading.Event()
+    stalled = threading.Event()
+    expired = threading.Event()
+
+    def delay(event, args):
+        if event != "open" or stalled.is_set():
+            return
+        if not isinstance(args[0], (str, bytes)):
+            return
+        if not os.fsdecode(args[0]).startswith("/dev/shm/areal-rtensor-"):
+            return
+        stalled.set()
+        loop.call_soon_threadsafe(opening.set)
+        if not proceed.wait(7):
+            expired.set()
+
+    # The worker is already a separate process. Delay only the first
+    # actor-side open. A native path that bypasses Python may finish early.
+    sys.addaudithook(delay)
+    workers = {
+        f"192.0.2.{n + 1}:9300": {
+            "view": torch.arange(79 + n * 137, dtype=torch.float32) + n
+        }
+        for n in range(15)
+    }
+    refs = [(peer, "view") for peer in workers] + [(next(iter(workers)), "view")]
+    local = asyncio.create_task(
+        rt.fetch(session, address, ["patches", "grid", "state", "patches"])
+    )
+    signal = asyncio.create_task(opening.wait())
+    try:
+        done, _ = await asyncio.wait(
+            (signal, local), return_when=asyncio.FIRST_COMPLETED, timeout=5
+        )
+        assert done
+        with Wire(workers, limit=4093) as wire:
+            other = await asyncio.wait_for(rt.fetch_many(wire, refs), 4)
+            assert not expired.is_set(), "local open blocked the other workers"
+            match(other, [workers[peer][key] for peer, key in refs])
+            assert sorted(wire.issued) == sorted(wire.acks)
+    finally:
+        proceed.set()
+        signal.cancel()
+        await asyncio.gather(signal, return_exceptions=True)
+        images = await asyncio.wait_for(local, 4)
+    return images, other
+
+
 async def fetch_actual():
     import live
 
@@ -456,9 +515,7 @@ async def fetch_actual():
             assert a.poll(10)
             address = a.recv()
             async with aiohttp.ClientSession() as session:
-                images = await rt.fetch(
-                    session, address, ["patches", "grid", "state", "patches"]
-                )
+                images = await collect_turn(session, address)
             a.send("status")
             assert a.poll(10)
             log, clean = a.recv()
@@ -481,8 +538,14 @@ def training(actor, group):
     table = live.batch()
     image, grid, state = table.values()
     if actor.rank == src:
-        image, grid, state, replay = actor.inputs
+        local, remote = actor.inputs
+        image, grid, state, replay = local
+        assert remote[0].data_ptr() != remote[-1].data_ptr()
         assert replay.data_ptr() != image.data_ptr()
+    else:
+        remote = [
+            torch.arange(79 + n * 137, dtype=torch.float32) + n for n in range(15)
+        ]
     # Collation identifies the same image in two turns and a later crop.
     batch = {
         "tokens": torch.arange(9),
@@ -490,13 +553,16 @@ def training(actor, group):
             Turn(grid, image),
             Turn(grid, image[3:80]),
             Turn(grid, state),
+            Turn(grid, remote[:15]),
             Turn(grid, image),
         ],
     }
     stream = raw(table["patches"]) + raw(table["state"])
+    stream += b"".join(raw(t) for t in remote[:15])
     values = actor.run(batch, src, fanout(src, stream))[KEY]
     assert values[0].frames is values[-1].frames
-    match([t.frames for t in values], [image, image[3:80], state, image])
+    match([values[i].frames for i in (0, 1, 2, 4)], [image, image[3:80], state, image])
+    match(values[3].frames, remote[:15])
     match([values[0].grid], [grid])
     actor.run(batch, src, {})
 

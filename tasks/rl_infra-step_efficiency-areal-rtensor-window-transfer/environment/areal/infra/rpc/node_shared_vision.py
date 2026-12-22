@@ -29,3 +29,20 @@ class NodeSharedVisionTransport:
             group=group,
             preserve_tensor_aliases=preserve_tensor_aliases,
         )
+
+
+def compact_trajectories(rows: list[dict]) -> list[dict]:
+    """Trim padding before actor distribution. Input token tensors have shape [1, T]."""
+    import copy
+
+    result = []
+    for row in rows:
+        n = int(row["attention_mask"].sum())
+        item = {
+            k: v[:, :n].clone()
+            if k in ("attention_mask", "input_ids", "loss_mask")
+            else copy.deepcopy(v)
+            for k, v in row.items()
+        }
+        result.append(item)
+    return result

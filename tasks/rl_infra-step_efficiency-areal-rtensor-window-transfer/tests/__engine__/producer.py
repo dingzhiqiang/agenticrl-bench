@@ -162,6 +162,9 @@ def expiry():
         Buffer.fail_close = True
         try:
             system.shutdown()
+        except OSError:
+            # Shutdown may report the adapter's close error after draining.
+            pass
         finally:
             Buffer.fail_close = False
         assert not m.live and not rt._shm_path(b["lease"]).exists()
@@ -195,3 +198,32 @@ def release_race():
             with raises(rt.ExportBusy):
                 issue()
             assert m.release(next_offer["lease"])
+
+
+def retirement():
+    """Local RPCs must progress while a remote registration closes."""
+    with world(96, 1) as system, concurrent.futures.ThreadPoolExecutor(3) as pool:
+        mgr = system.exports
+        x = torch.arange(3)
+        remote = mgr.offer([x], "rdma", 0, 48)
+        local = mgr.offer([x], "shm", 0, 48)
+        slot = mgr.live[remote["lease"]].slot
+        started, finish = threading.Event(), threading.Event()
+        close = slot.close
+
+        def hold():
+            started.set()
+            assert finish.wait(8)
+            close()
+
+        with patch.object(slot, "close", hold):
+            release = pool.submit(mgr.release, remote["lease"], expired=True)
+            try:
+                assert started.wait(3)
+                assert pool.submit(mgr.release, local["lease"]).result(3)
+                fresh = pool.submit(mgr.offer, [x], "shm", 0, 32).result(3)
+                assert exported(fresh) == raw(x)
+                assert pool.submit(mgr.release, fresh["lease"]).result(3)
+            finally:
+                finish.set()
+                release.result(3)

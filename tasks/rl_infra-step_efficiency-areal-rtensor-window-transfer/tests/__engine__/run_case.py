@@ -20,6 +20,11 @@ def main():
 
     torch.set_num_threads(1)
     module, name = sys.argv[2].split(".")
+    if module == "pressure":
+        import pressure
+
+        print(json.dumps(dict(case=name, metrics=pressure.exercise(name))))
+        return
     if module == "vision":
         result = vision.exercise(name)
         print(json.dumps({"case": name, "metrics": result}))

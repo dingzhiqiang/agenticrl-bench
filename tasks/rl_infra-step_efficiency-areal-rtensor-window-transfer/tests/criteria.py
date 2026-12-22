@@ -11,7 +11,7 @@ from rewardkit import criterion
 def check(workspace: Path, case: str) -> float:
     data = json.loads(Path(os.environ["RK_VERDICT"]).read_text())
     values = [item["passed"] for item in data["cases"].values()]
-    if len(values) != 13 or any(type(v) is not bool for v in values):
+    if len(values) != 9 or any(type(v) is not bool for v in values):
         raise ValueError("Incomplete RTensor report")
     if sum(values) != data["passed"]:
         raise ValueError("Inconsistent RTensor report")

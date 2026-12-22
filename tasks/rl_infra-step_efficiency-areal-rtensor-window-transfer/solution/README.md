@@ -19,6 +19,7 @@ starter and a smoke test. The Oracle runs [solve.sh](solve.sh) to apply
 the verifier receives two Python modules and their checksums. It supplies
 its own address helpers and test cases in a separate image. The submitted
 code runs as an unprivileged user in a fresh interpreter per check.
+The agent and verifier each have a four-CPU, 8 GiB budget.
 
 ## Local run
 
@@ -52,7 +53,7 @@ libraries. The default account in the verifier image is `agent`.
 
 `cases.json` reports each check and the failing assertion or error. The
 live case also reports logical and transferred payload sizes. RewardKit
-writes `score` as scenarios passed divided by 13 and `reward` as the all-pass gate.
+writes `score` as scenarios passed divided by nine and `reward` as the all-pass gate.
 The smoke test is intentionally unscored.
 
 [Producer checks](../tests/__engine__/producer.py) examine bytes and
@@ -66,10 +67,62 @@ so these results establish no RDMA throughput or end-to-end training gain.
 Linux. The verifier assigns the same node name to ranks 0 and 2 and
 distinct names to ranks 1 and 3. It checks Gloo messages, kernel mapping
 identities, old views after eviction, per-group traffic and collective
-failure recovery. The last check takes its source images from the live
-rollout process. These checks require loopback, /proc and a writable
-shared /dev/shm. Each of the 13 scenarios earns one point only when all
+failure recovery. The last check combines a live rollout process with 15
+simulated remote peers. A Python audit hook delays the first local shared
+memory open. The other workers must make progress while that call waits,
+even with one thread in the default executor. A native open outside the
+hook may complete first. The actor must deliver the resulting images to
+the four training ranks. These checks require loopback, /proc and a writable
+shared /dev/shm. Each of the nine scenarios earns one point only when all
 its constituent checks pass.
+
+[Pressure checks](../tests/__engine__/pressure.py) start four fresh ranks
+per replay. Each rank builds its inputs, warms up PyTorch and Gloo, then
+drops the warmup cache. The parent samples Linux `RssAnon` for each child
+during the workload, polling for exit at two millisecond intervals. Peak
+growth is measured above that rank's baseline. This is a sampled peak and
+can miss short transients. The output files live under the verifier's
+temporary directory. File-backed and anonymous pages are accounted for
+separately. These checks require readable `/proc` entries for child
+processes. Allow 1 GiB free on the temporary filesystem.
+
+For each call the instrumented Gloo methods report pixel message counts
+and sizes, the total serialized input to control operations across ranks,
+and the maximum number of control operations on any one rank. The supplied
+callback counts once. The barrier counts once with zero bytes. The report
+stores `extra_anon_bytes` by rank and rows of
+`[payload_bytes, control_bytes, operations, allowed_operations]` in `turns`.
+Only the pressure runs enforce the benchmark limits. The verifier runs
+these scenarios sequentially so each has access to the full CPU allocation.
+
+## Recurring turn cost
+
+Each pressure workload reserves two byte arrays before the RSS baseline.
+Every rank times 16 single-threaded NumPy copies of the workload's total
+storage span. The median of the last 13 is its local copy cost. A sparse
+workload gets six such copies plus 2 ms per turn. Other workloads get
+two copies plus 2 ms. This calibrates the allowance on the test host.
+
+After testing the original workload, each group fills the cache, runs
+three warmup turns and measures eleven more. The verifier times the
+distribution call with `time.process_time_ns`. This includes CPU time on
+background threads in the process. It excludes the test's synchronization
+before the call, the observer's extra serialization to count bytes, and
+subsequent output verification. A separate watchdog bounds deadlocks.
+The 12-trajectory workload includes six small tool observations.
+The history, subgroup and rollback replays also evict a source mapping
+while peers still hold the previous batch. A node that retained the
+image should receive only changed blocks, including after a failure.
+Every rank must meet its own median CPU budget. The `cpu_ns` array holds
+one `[copy_cost, median_turn_cost, budget]` row per rank.
+
+The inputs include recurring views, a changed region outside the crop,
+occasional observations, or a small update on every turn. All results
+are checked. An untimed final write through NumPy checks that a change
+to large source data becomes visible even when the tensor's identity
+and PyTorch version counter have stayed the same. For a reproduction,
+give the verifier four CPU cores and avoid unrelated CPU-heavy processes
+on those cores. Host contention can still affect CPU measurements.
 
 To reproduce a partial implementation, start with a fresh copy of the
 starter and copy either patched module into its corresponding location.
@@ -89,7 +142,6 @@ requires two payloads of 256 MiB and 64 MiB. On a second fetch the worker
 replaces the second shard between windows. The old snapshot must fail.
 The script then starts a fresh fetch and compares the new bits. All
 three trials check worker cleanup. Reported times include validation.
-
 
 For the training side run
 `python solution/replay_actor.py "$BENCH_SUBMISSION"` with the Golden
