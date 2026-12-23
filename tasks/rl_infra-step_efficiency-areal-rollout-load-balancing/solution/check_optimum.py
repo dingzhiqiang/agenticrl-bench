@@ -1,0 +1,64 @@
+"""Audit the verifier and a solved submission against direct enumeration."""
+
+import argparse
+import asyncio
+import random
+import sys
+from collections import Counter
+from fractions import Fraction
+from itertools import product
+from pathlib import Path
+from uuid import uuid4
+
+
+def brute_force(base, caps, jobs):
+    best = None
+    for assignment in product(caps, repeat=len(jobs)):
+        work = base.copy()
+        for owner, size in zip(assignment, jobs, strict=True):
+            work[owner] += size
+        peak = max(Fraction(work[k], c) for k, c in caps.items())
+        if best is None or peak < best:
+            best = peak
+    return best
+
+
+async def main(submission):
+    sys.path.insert(0, str(submission.resolve()))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/__engine__"))
+    from placement import Scene, optimum
+
+    rng = random.Random(20261223)
+    total = 0
+    for m in range(1, 5):
+        for n in range(6):
+            for _ in range(50):
+                s = await Scene.create([rng.randint(1, 7) for _ in range(m)])
+                # Pin a distinct pre-existing turn to each replica using only
+                # public health transitions. No knowledge of solver tie breaks.
+                base = Counter()
+                for k in s.caps:
+                    for j in s.caps:
+                        await s.health(j, j == k)
+                    base[k] = rng.randint(1, 5000)
+                    await s.wave(s.turn(base[k], uuid4().hex))
+                for k in s.caps:
+                    await s.health(k, True)
+                costs = [rng.randint(1, 5000) for _ in range(n)]
+                target = brute_force(base, s.caps, costs)
+                assert optimum(base, s.caps, costs) == target
+                if costs:
+                    grants = await s.wave(*(s.turn(x) for x in costs))
+                    for g, x in zip(grants, costs, strict=True):
+                        base[g.backend_id] += x
+                    assert (
+                        max(Fraction(base[k], c) for k, c in s.caps.items()) == target
+                    )
+                total += 1
+    print(f"Verified {total} instances including empty residual assignments")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("submission", type=Path)
+    asyncio.run(main(parser.parse_args().submission))

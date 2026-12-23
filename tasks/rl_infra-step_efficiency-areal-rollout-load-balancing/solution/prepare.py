@@ -107,6 +107,28 @@ def main():
         'class GenerationConnectionError(GenerationRejectedError):\n    """No request reached the generation backend."""\n\n    code = "generation_connection_failed"\n\n\nclass RouteClient:',
     )
     use_starter_policy(root)
+    for model, fields in (
+        (
+            "Acquire",
+            "    work_ms: int | None = Field(default=None, ge=1, le=1_000_000, strict=True)\n",
+        ),
+        (
+            "Release",
+            "    return_after_ms: int | None = Field(default=None, ge=0, le=1_000_000, strict=True)\n"
+            "    return_work_ms: int | None = Field(default=None, ge=1, le=1_000_000, strict=True)\n",
+        ),
+    ):
+        header = f"class {model}(PoolIdentity):\n"
+        replace_once(root, BACKEND, header, header + fields)
+    replace_once(
+        root,
+        BACKEND,
+        "    async def acquire(",
+        "    async def acquire_wave(self, requests: list[Acquire]) -> list[LeaseResponse]:\n"
+        '        """Place a simultaneous group of estimated turns. See lease-contract.md."""\n'
+        "        raise NotImplementedError\n\n"
+        "    async def acquire(",
+    )
     shutil.copyfile(
         HERE / "environment" / ROUTER / "transport.py", root / ROUTER / "transport.py"
     )

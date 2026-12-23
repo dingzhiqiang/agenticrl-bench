@@ -1,618 +1,389 @@
-"""Causal placement replays. Only the driver knows the future event schedule."""
+"""Independent exact oracle and public-API ledger for simultaneous turns."""
 
-import random
-from dataclasses import dataclass
+from collections import Counter
 from fractions import Fraction
-from functools import partial
+from math import lcm
 from uuid import uuid4
 
-from replay import expect, new_pool
-
-HORIZON = 5.0
-TAIL_AGE = 120.0
-MIN_GAIN = 0.60
-WAVES = 48
+from replay import expect, new_pool, routing_error
 
 
-@dataclass(frozen=True)
-class Turn:
-    owner: int
-    session: str
-    start: float
-    end: float
-    outcome: str = "completed"
-    close: bool = False
-    retry: bool = False
-
-    def overlap(self):
-        seconds = max(0.0, min(HORIZON, self.end) - max(0, self.start))
-        return seconds * (2 if self.start <= -TAIL_AGE else 1)
-
-
-def recurring(owner, rng, *, service, gap, offset, active, repeats=3, session=None):
-    """Place the last observed transition at -offset, then play its next turn."""
-    sid = session or uuid4().hex
-    start = -offset if active else gap - offset
-    assert (start < 0 < start + service) if active else (start > 0)
-    yield Turn(owner, sid, start, start + service)
-    # A slow tool or an atypically long generation can interrupt a cadence.
-    # Keep the most recent intervals predictive, without making them exact.
-    for j in range(repeats):
-        stall = (
-            rng.uniform(2.2, 3.5)
-            if j == 1 and repeats >= 3 and rng.random() < 0.4
-            else 1
-        )
-        end = start - gap * rng.uniform(0.94, 1.06) * stall
-        start = end - service * rng.uniform(0.94, 1.06) * stall
-        yield Turn(owner, sid, start, end, retry=rng.random() < 0.35)
-
-
-def tail_interference(i, rng, rank, capacity):
-    # Equal occupancy, including a younger lease on the older replica.
-    for _ in range(capacity):
-        age = rng.uniform(4, 40) if rank == 0 else rng.uniform(126, 220)
-        yield Turn(i, uuid4().hex, -age, rng.uniform(5, 9), retry=True)
-        yield Turn(i, uuid4().hex, -rng.uniform(0.5, 3), 8)
-        yield Turn(i, uuid4().hex, -250, -0.4, "aborted", close=True)
-
-
-def first_tool_wait(i, rng, rank, capacity):
-    for _ in range(capacity):
-        session = uuid4().hex
-        stop = -rng.uniform(7, 12) if rank == 0 else -rng.uniform(0.1, 0.8)
-        yield Turn(i, session, stop - 4, stop)
-        if rank:
-            yield Turn(i, session, rng.uniform(0.5, 1.5), 6.5)
-        # Recent activity is not necessarily an open tool wait.
-        for _ in range(rng.randint(1, 4)):
-            outcome = rng.choice(("failed", "aborted", "not_sent", "completed"))
-            yield Turn(
-                i,
-                uuid4().hex,
-                -2,
-                -rng.uniform(0.01, 0.4),
-                outcome,
-                close=outcome == "completed",
-            )
-
-
-def tool_cadence(i, rng, rank, capacity):
-    # A less recent completion can be closer to its next turn.
-    for _ in range(capacity):
-        gap = rng.uniform(7, 14)
-        until = rng.uniform(5.6, 6.4) if rank == 0 else rng.uniform(0.6, 1.7)
-        yield from recurring(
-            i, rng, service=5, gap=gap, offset=gap - until, active=False
-        )
-
-
-def remaining_decode(i, rng, rank, capacity):
-    for _ in range(capacity):
-        service = rng.uniform(7.5, 16)
-        left = rng.uniform(0.9, 1.9) if rank == 0 else rng.uniform(5.2, 7)
-        yield from recurring(
-            i, rng, service=service, gap=9, offset=service - left, active=True
-        )
-
-
-def replica_service(i, rng, rank, capacity):
-    # A first turn lacks personal history. Peers on that replica provide evidence.
-    typical = rng.uniform(2.4, 3.5) if rank == 0 else rng.uniform(8, 10)
-    for n in range(7):
-        end = -8 - 3 * n
-        yield Turn(
-            i,
-            uuid4().hex,
-            end - typical * (rng.uniform(0.8, 1.2) if n else 4),
-            end,
-            close=True,
-        )
-    for outcome in ("failed", "not_sent", "aborted"):
-        yield Turn(i, uuid4().hex, -30, -rng.uniform(0.2, 2), outcome, close=True)
-    for _ in range(capacity):
-        age = rng.uniform(1.3, 1.9)
-        yield Turn(i, uuid4().hex, -age, typical - age)
-
-
-def mixed_burst(i, rng, rank, capacity):
-    # A warm decode plus an idle cohort. Both affect the cost of a burst.
-    for _ in range(capacity):
-        age = rng.uniform(1, 5)
-        left = rng.uniform(0.8, 7)
-        yield from recurring(i, rng, service=age + left, gap=8, offset=age, active=True)
-        gap = rng.uniform(8, 14)
-        until = rng.uniform(0.5, 6.8)
-        yield from recurring(
-            i, rng, service=rng.uniform(2, 6), gap=gap, offset=gap - until, active=False
-        )
-
-
-def concurrent_turns(i, rng, rank, capacity):
-    # A short sibling finishing first is not a new idle period. A failed
-    # sibling and duplicates do not change the original turn's start time.
-    for _ in range(capacity):
-        sid = uuid4().hex
-        age = rng.uniform(2, 4)
-        left = rng.uniform(0.5, 1.2) if rank == 0 else rng.uniform(5.5, 9)
-        for turn in recurring(
-            i,
-            rng,
-            service=age + left,
-            gap=8,
-            offset=age,
-            active=True,
-            session=sid,
-            repeats=4,
-        ):
-            yield turn
-            yield Turn(i, sid, turn.start + 0.1, turn.start + 0.35, retry=True)
-            yield Turn(
-                i, sid, turn.start + 0.2, turn.start + 0.6, "not_sent", retry=True
-            )
-
-
-def changed_epoch(i, rng, rank, capacity):
-    # A new weight version changes response length. Sessions remain bound.
-    for _ in range(capacity):
-        sid = uuid4().hex
-        for n in range(7):
-            start = -310 + n * 20
-            duration = rng.uniform(9, 11) if rank == 0 else rng.uniform(2, 3)
-            yield Turn(i, sid, start, start + duration)
-        age = rng.uniform(1.2, 2.1)
-        left = rng.uniform(0.7, 1.2) if rank == 0 else rng.uniform(5.6, 9)
-        yield from recurring(
-            i,
-            rng,
-            service=age + left,
-            gap=9,
-            offset=age,
-            active=True,
-            session=sid,
-            repeats=2,
-        )
-
-
-def history(i, rng, sid, end, samples, *, overlap=False):
-    """Reconstruct prior successful cycles ending at a given time.
-
-    Each (tool wait, decode) sample starts after the previous completion.
-    Include at least one full short/long cycle in the observable prefix.
-    """
-    samples = list(samples)
-    rng.shuffle(samples)
-    for gap, duration in samples:
-        start = end - duration * rng.uniform(0.98, 1.02)
-        yield Turn(i, sid, start, end, retry=rng.random() < 0.3)
-        if overlap:
-            yield Turn(i, sid, start + 0.1, start + 0.5, retry=True)
-        end = start - gap * rng.uniform(0.98, 1.02)
-    yield Turn(i, sid, end - 3, end)
-
-
-def active_mix(i, rng, sid, age, remaining, *, overlap=False):
-    # Quick calls are common but cannot explain a turn that has already
-    # outlived all of them. The long population is observed less frequently.
-    samples = [(7, age * rng.uniform(0.2, 0.65)) for _ in range(6)]
-    samples += [(7, age + remaining)] * 3
-    yield from history(i, rng, sid, -age - 7, samples, overlap=overlap)
-    yield Turn(i, sid, -age, remaining, retry=True)
-
-
-def waiting_mix(i, rng, sid, elapsed, until, duration):
-    # Short tool completions and longer calls predict different following
-    # generations. The agent is still waiting when the wave arrives.
-    samples = [(rng.uniform(0.7, 1.3), rng.uniform(2, 9)) for _ in range(6)]
-    samples += [(elapsed + until, duration)] * 3
-    yield from history(i, rng, sid, -elapsed, samples)
-    yield Turn(i, sid, until, until + duration)
-
-
-def mixed_history(profile, i, rng, rank, capacity):
-    """A second traffic regime for each placement objective."""
-    if profile is first_tool_wait:
-        # First waits have no personal samples. Only old, already closed
-        # trajectories have completed an entire tool round trip.
-        gap = rng.uniform(7, 10) if rank == 0 else rng.uniform(1.8, 2.5)
-        for n in range(6):
-            sid = uuid4().hex
-            end = -25 - n * 4
-            yield Turn(i, sid, end - 6, end)
-            yield Turn(i, sid, end + gap, end + gap + 6, close=True)
-    if profile is replica_service:
-        # Several recent short jobs obscure the slower service population.
-        typical = rng.uniform(8.4, 9.0) if rank == 0 else rng.uniform(15, 24)
-        durations = [typical] * 5 + [rng.uniform(1.1, 4) for _ in range(10)]
-        rng.shuffle(durations)
-        for n, duration in enumerate(durations):
-            end = -12 - 2 * n
-            yield Turn(i, uuid4().hex, end - duration, end, close=True)
-
-    for _ in range(capacity):
-        sid = uuid4().hex
-        if profile is tail_interference:
-            # A long decode can be nearly done. Estimate its residual
-            # alongside a younger decode on the same replica.
-            age = rng.uniform(130, 230)
-            left = rng.uniform(0.8, 1.8) if rank == 0 else rng.uniform(8, 18)
-            service = age + left
-            # Long histories need finer jitter than a five-second horizon.
-            for n in range(4):
-                end = -age - 9 - n * (service + 9)
-                yield Turn(i, sid, end - service * rng.uniform(0.998, 1.002), end)
-            yield Turn(i, sid, -age, left)
-            yield Turn(i, uuid4().hex, -rng.uniform(1, 4), 7)
-        elif profile is first_tool_wait:
-            idle = rng.uniform(0.2, 0.8)
-            yield Turn(i, sid, -idle - 6, -idle)
-            yield Turn(i, sid, gap - idle, gap - idle + 6)
-        elif profile is tool_cadence:
-            until = rng.uniform(6, 8) if rank == 0 else rng.uniform(0.5, 1.6)
-            yield from waiting_mix(i, rng, sid, rng.uniform(3, 8), until, 6)
-        elif profile is remaining_decode:
-            left = rng.uniform(0.7, 1.8) if rank == 0 else rng.uniform(6, 12)
-            yield from active_mix(i, rng, sid, rng.uniform(6, 14), left)
-        elif profile is replica_service:
-            age = rng.uniform(7, 7.6)
-            yield Turn(i, sid, -age, typical - age)
-        elif profile is mixed_burst:
-            yield from active_mix(i, rng, sid, rng.uniform(5, 12), rng.uniform(0.7, 7))
-            yield from waiting_mix(
-                i,
-                rng,
-                uuid4().hex,
-                rng.uniform(3, 7),
-                rng.uniform(0.6, 5.5),
-                rng.uniform(1.2, 7),
-            )
-        elif profile is concurrent_turns:
-            left = rng.uniform(0.8, 1.7) if rank == 0 else rng.uniform(6, 12)
-            age = rng.uniform(7, 14)
-            yield from active_mix(i, rng, sid, age, left, overlap=True)
-            yield Turn(i, sid, -age + 0.15, -age + 0.6, "not_sent", retry=True)
-        elif profile in (changed_epoch, epoch_shift):
-            # The old version has the opposite tool mix. The new version's
-            # short decodes may recur several times inside one horizon.
-            for n in range(8):
-                end = -300 + 20 * n
-                yield Turn(i, sid, end - (8 if rank == 0 else 1), end)
-            duration = rng.uniform(1.1, 1.5)
-            gap = rng.uniform(7, 8) if rank == 0 else rng.uniform(0.65, 0.95)
-            until = rng.uniform(0.15, 0.5)
-            yield from history(i, rng, sid, until - gap, [(gap, duration)] * 5)
-            while until < HORIZON:
-                yield Turn(i, sid, until, until + duration)
-                until += duration + gap
-        else:
-            raise ValueError(profile)
-
-
-def ordered_history(profile, i, rng, rank, capacity):
-    """Replay order-sensitive traffic. Timing noise is independent of replica ID."""
-    if profile is replica_service:
-        # A burst of one-off jobs after a long quiet interval. Include some
-        # jobs so short that the active generation has already outlived them.
-        new = rng.uniform(8.2, 9.0) if rank == 0 else rng.uniform(15, 19)
-        old = rng.uniform(15, 19) if rank == 0 else rng.uniform(8.2, 9.0)
-        for end, duration, count in ((-rng.uniform(220, 350), old, 18), (-12, new, 6)):
-            for k in range(count):
-                service = duration if k % 3 else 2
-                yield Turn(i, uuid4().hex, end - k - service, end - k, close=True)
-        for _ in range(capacity):
-            age = rng.uniform(7, 7.6)
-            yield Turn(i, uuid4().hex, -age, new - age)
-        return
-    for _ in range(capacity):
-        sid = uuid4().hex
-        if profile is remaining_decode:
-            # Same marginal distributions but a different association between
-            # tool latency and the length of its response.
-            age = rng.uniform(4, 9)
-            short, long = age + rng.uniform(0.8, 1.6), age + rng.uniform(6, 11)
-            fast, slow = rng.uniform(1, 2), rng.uniform(7, 10)
-            gap = rng.choice([fast, slow])
-            other = slow if gap == fast else fast
-            service, alt = (short, long) if rank == 0 else (long, short)
-            pairs = [(gap, service), (other, alt)] * 5
-            yield from history(i, rng, sid, -age - gap, pairs)
-            yield Turn(i, sid, -age, service - age)
-        elif profile is concurrent_turns:
-            # A small follower finishes just after its longer sibling.
-            # Individual call times and the duration of a busy interval differ.
-            age = rng.uniform(5, 9)
-            end = -age - rng.uniform(7, 9)
-            left = rng.uniform(1, 1.6) if rank == 0 else rng.uniform(6, 10)
-            service = age + left
-            for _ in range(5):
-                start = end - service * rng.uniform(0.98, 1.02)
-                yield Turn(i, sid, start, end - 0.2, retry=True)
-                yield Turn(i, sid, end - 0.6, end)
-                end = start - rng.uniform(7, 9)
-            yield Turn(i, sid, -age, left - 0.2)
-            yield Turn(i, sid, left - 0.6, left)
-        else:
-            # Multi-stage workflows revisit the same tools in order. The
-            # multiset of past gaps alone does not reveal the next stage.
-            idle = rng.uniform(0.2, 0.5)
-            soon = rng.uniform(0.9, 1.5)
-            late = rng.uniform(6.5, 9)
-            if profile is tool_cadence:
-                pattern = [late] + [soon] * rng.randint(1, 3)
-                offset = 0 if rank == 0 else rng.randrange(1, len(pattern))
-                duration = 6
-            elif profile is mixed_burst:
-                pattern = [soon, late, rng.uniform(2.5, 4.5)]
-                offset = rng.randrange(len(pattern))
-                duration = rng.uniform(1.4, 3.2)
-            else:
-                raise ValueError(profile)
-            end = -idle
-            for n in range(1, 4 * len(pattern) + 1):
-                start = end - duration * rng.uniform(0.99, 1.01)
-                yield Turn(i, sid, start, end)
-                end = start - pattern[(offset - n) % len(pattern)] * rng.uniform(
-                    0.99, 1.01
-                )
-            end = -idle
-            for n in range(len(pattern) + 1):
-                start = end + pattern[(offset + n) % len(pattern)]
-                if start >= HORIZON:
-                    break
-                end = start + duration
-                yield Turn(i, sid, start, end)
-
-
-ORDERED = (
-    tool_cadence,
-    remaining_decode,
-    replica_service,
-    mixed_burst,
-    concurrent_turns,
-)
-
-
-def convoy(i, rng, rank, capacity):
-    # The busiest-looking replica will empty first. All other owners
-    # have open sessions with repeatable near-term tool completions.
-    for _ in range(capacity):
-        for _ in range(rng.randint(3, 5)):
-            gap = rng.uniform(7, 10) if rank == 0 else rng.uniform(1.4, 2.8)
-            yield from recurring(i, rng, service=6, gap=gap, offset=0.6, active=False)
-        if rank == 0:
-            yield from recurring(i, rng, service=6, gap=8, offset=5.1, active=True)
-
-
-def inversion(i, rng, rank, capacity):
-    for _ in range(capacity):
-        for _ in range(2 if rank == 0 else 1):
-            age = rng.uniform(3, 6)
-            left = rng.uniform(0.4, 1.3) if rank == 0 else rng.uniform(6, 10)
-            yield from recurring(
-                i, rng, service=age + left, gap=8, offset=age, active=True, repeats=5
-            )
-
-
-def epoch_shift(i, rng, rank, capacity):
-    # A release-only slowdown and its reversal at publication. No idle
-    # gap gives away which population is current.
-    for n in range(15):
-        end = -128 - 5 * n
-        duration = 16 if rank == 0 else 8.2
-        yield Turn(i, uuid4().hex, end - duration, end, close=True)
-    for n in range(5):
-        duration = (8.1 if rank == 0 else 16) * rng.uniform(0.98, 1.02)
-        end = -12 - 4 * n
-        yield Turn(i, uuid4().hex, end - duration, end, close=True)
-    for _ in range(capacity):
-        for _ in range(2 if rank == 0 else 1):
-            age = rng.uniform(7, 7.4)
-            yield Turn(i, uuid4().hex, -age, (8.1 if rank == 0 else 16) - age)
-
-
-UNEVEN = (convoy, inversion, epoch_shift)
-
-
-async def wave(profile, rng, index, *, mode="basic"):
-    from areal.v2.inference_service.router.backend import (
-        Acquire,
-        BackendRegistry,
-        CloseSession,
-        Release,
-        SetPoolState,
-    )
-
-    width = 2 if profile is mixed_burst else 1
-    size = 8 if width == 2 else (2, 3, 4, 8)[index % 4]
-    capacities = [rng.choice((1, 2, 3)) for _ in range(size)]
-    ranks = list(range(size))
-    rng.shuffle(ranks)
-    generate = {
-        "basic": profile,
-        "mixed": partial(mixed_history, profile),
-        "ordered": partial(ordered_history, profile),
-    }[mode]
-    turns = [
-        turn
-        for i, rank in enumerate(ranks)
-        for turn in generate(i, rng, rank, capacities[i])
-    ]
-    # The new wave remains live through the observation window. It never
-    # counts as background work. Release events precede arrivals on ties.
-    events = [(t.start, 2, j) for j, t in enumerate(turns)]
-    events += [(t.end, 0, j) for j, t in enumerate(turns)]
-    events += [
-        (t.start + min(0.05, (t.end - t.start) / 2), 3, j)
-        for j, t in enumerate(turns)
-        if t.retry
-    ]
-    events.append((0, 1, -1))
-    if profile in (changed_epoch, epoch_shift):
-        events.append((-120, 1, -2))
-    registry = BackendRegistry()
-    now = rng.uniform(1000, 10000)
-    origin = now
-    registry._clock = lambda: now
-    pool, identity = await new_pool(tuple(capacities), registry=registry)
-    bindings, grants, probes = set(), {}, []
-    counts = [0] * size
-    version = 7
-
-    async def release(lease, outcome):
-        await pool.release(
-            Release(**identity, lease_id=lease.lease_id, outcome=outcome)
-        )
-
-    for when, kind, j in sorted(events):
-        now = origin + when
-        if j == -2:
-            for seq, state, version in ((2, "PAUSED", 7), (3, "READY", 8)):
-                await pool.set_state(
-                    identity["pool_id"],
-                    SetPoolState(
-                        run_id=identity["run_id"],
-                        control_seq=seq,
-                        state=state,
-                        weight_version=version,
-                    ),
-                )
+def optimum(initial, capacities, costs):
+    """Minimum peak for each subset assigned to the first k eligible replicas."""
+    scale = lcm(*capacities.values())
+    sums = [0]
+    for work in costs:
+        sums += [s + work for s in sums]
+    dp = None
+    for owner, capacity in capacities.items():
+        price = [(initial[owner] + work) * (scale // capacity) for work in sums]
+        if dp is None:
+            dp = price
             continue
-        if j == -1:
+        nxt = []
+        for mask in range(len(sums)):
+            # Include the empty assignment even for a heavily preloaded owner.
+            best = max(price[0], dp[mask])
+            part = mask
+            while part:
+                best = min(best, max(price[part], dp[mask ^ part]))
+                part = (part - 1) & mask
+            nxt.append(best)
+        dp = nxt
+    return Fraction(dp[-1], scale)
+
+
+class Scene:
+    """Observe only grants and snapshots. Follow the solution's own ties."""
+
+    @classmethod
+    async def create(cls, capacities=(1, 1)):
+        from areal.v2.inference_service.router import backend
+
+        s = cls()
+        s.api = backend
+        s.router, s.identity = await new_pool(capacities)
+        s.caps = {str(i): c for i, c in enumerate(capacities)}
+        s.up = set(s.caps)
+        s.ms = 100_000
+        s.router._clock = lambda: (s.ms + 0.01) / 1000
+        s.version, s.seq = 7, 1
+        s.active, s.sessions, s.forecasts = {}, {}, {}
+        s.issued = set()
+        return s
+
+    def turn(self, work, sid=None):
+        return self.api.Acquire(
+            **self.identity, request_id=uuid4().hex, work_ms=work, session_id=sid
+        )
+
+    async def health(self, key, up):
+        await self.router.update_health(
+            **self.identity, backend_id=key, healthy=up, control_seq=self.seq
+        )
+        (self.up.add if up else self.up.discard)(key)
+
+    async def state(self, status, increment=0):
+        self.seq += 1
+        self.version += increment
+        await self.router.set_state(
+            self.identity["pool_id"],
+            self.api.SetPoolState(
+                run_id=self.identity["run_id"],
+                state=status,
+                control_seq=self.seq,
+                weight_version=self.version,
+            ),
+        )
+        if increment:
+            self.forecasts.clear()
+        await self.check()
+
+    async def check(self):
+        snap = await self.router.snapshot(**self.identity)
+        counts = Counter(g.backend_id for _, g, _ in self.active.values())
+        expect(
+            snap["outstanding"] == len(self.active)
+            and snap["sessions"] == len(self.sessions),
+            "Reservation or session count mismatch",
+        )
+        for k in self.caps:
             expect(
-                profile in UNEVEN
-                or len(
-                    set(Fraction(n, c) for n, c in zip(counts, capacities, strict=True))
-                )
-                == 1,
-                "Replay did not start at a capacity tie",
+                snap["backends"][k]["outstanding"] == counts[k],
+                f"Wrong active count on {k}",
             )
-            for _ in range(width):
-                req = Acquire(
-                    **identity, request_id=uuid4().hex, session_id=uuid4().hex
-                )
-                lease = await pool.acquire(req)
-                k = int(lease.backend_id)
-                loads = [
-                    Fraction(n, c) for n, c in zip(counts, capacities, strict=True)
-                ]
+
+    def accept(self, requests, grants):
+        expect(
+            isinstance(grants, list) and len(grants) == len(requests),
+            "Expected one ordered grant per turn",
+        )
+        fresh = []
+        for r, g in zip(requests, grants, strict=True):
+            if r.request_id in self.active:
+                expect(g == self.active[r.request_id][1], "Retry changed a live grant")
+                continue
+            k = g.backend_id
+            expect(
+                k in self.up
+                and g.backend_addr == f"http://backend-{k}.invalid"
+                and g.weight_version == self.version,
+                "Invalid owner, address or policy",
+            )
+            expect(g.lease_id and g.lease_id not in self.issued, "Lease ID reused")
+            self.issued.add(g.lease_id)
+            self.forecasts.pop(r.session_id, None)
+            fresh.append((r, g))
+        if not fresh:
+            return
+        caps = {k: c for k, c in self.caps.items() if k in self.up}
+        base = Counter()
+        for a, g, t in self.active.values():
+            base[g.backend_id] += (
+                5000
+                if a.work_ms is None
+                else max(1, min(5000, t + a.work_ms - self.ms))
+            )
+        for sid, (start, end) in self.forecasts.items():
+            # Cumulative service by each endpoint of the window.
+            base[self.sessions[sid]] += max(0, min(end, self.ms + 5000) - start) - max(
+                0, min(end, self.ms) - start
+            )
+        pinned = self.sessions.copy()
+        costs = Counter()
+        actual = base.copy()
+        for r, g in fresh:
+            sid, k = r.session_id, g.backend_id
+            if sid is not None:
                 expect(
-                    0 <= k < size
-                    and (profile in UNEVEN or loads[k] == min(loads))
-                    and lease.weight_version == version,
-                    "Wave violated capacity priority or used stale weights",
+                    self.sessions.setdefault(sid, k) == k,
+                    "Split a session across owners",
                 )
-                counts[k] += 1
-                probes.append(lease)
-            continue
-        turn = turns[j]
-        i = turn.owner
-        if kind == 2:
-            first = turn.session not in bindings
-            if first:
-                expect(when < 0, "Unexpected new background session after the wave")
-                # Only control initial bindings. Every return and every scored
-                # placement sees the full healthy set.
-                for k in range(size):
-                    if k != i:
-                        await pool.update_health(
-                            **identity, backend_id=str(k), healthy=False
-                        )
-            req = Acquire(**identity, request_id=uuid4().hex, session_id=turn.session)
-            lease = await pool.acquire(req)
+            if r.work_ms is None:
+                if sid not in pinned:
+                    counts = Counter(x.backend_id for _, x, _ in self.active.values())
+                    loads = {i: Fraction(counts[i], c) for i, c in caps.items()}
+                    expect(
+                        loads[k] == min(loads.values()),
+                        "Legacy admission ignored wave leases",
+                    )
+            else:
+                charge = min(5000, r.work_ms)
+                actual[k] += charge
+                if sid in pinned:
+                    base[pinned[sid]] += charge
+                else:
+                    costs[(sid, r.request_id if sid is None else None)] += charge
+            self.active[r.request_id] = (r, g, self.ms)
+        if fresh[0][0].work_ms is not None:
+            target = optimum(base, caps, costs.values())
+            observed = max(Fraction(actual[k], c) for k, c in caps.items())
             expect(
-                lease.backend_id == str(i) and lease.weight_version == version,
-                "Background session moved or used stale weights",
+                target == observed, f"Peak {observed}, optimum {target} at {self.ms} ms"
             )
-            if first:
-                bindings.add(turn.session)
-                for k in range(size):
-                    if k != i:
-                        await pool.update_health(
-                            **identity, backend_id=str(k), healthy=True
-                        )
-            grants[j] = (req, lease)
-            counts[i] += 1
-        elif kind == 3:
-            req, lease = grants[j]
-            expect(
-                await pool.acquire(req) == lease, "Retry did not recover the same lease"
-            )
+
+    async def wave(self, *rs, single=False):
+        if single:
+            grants = [await self.router.acquire(rs[0].model_copy())]
         else:
-            _, lease = grants.pop(j)
-            await release(lease, turn.outcome)
-            if turn.retry:
-                await release(lease, turn.outcome)
-            counts[i] -= 1
-            if turn.close:
-                await pool.close_session(
-                    CloseSession(**identity, session_id=turn.session)
-                )
-    state = await pool.snapshot(**identity)
+            grants = await self.router.acquire_wave([r.model_copy() for r in rs])
+        self.accept(rs, grants)
+        await self.check()
+        for r, g in zip(rs, grants, strict=True):
+            expect(
+                await self.router.acquire(r.model_copy()) == g,
+                "Wrong response order or duplicate lease",
+            )
+        await self.check()
+        return grants
+
+    async def end(self, r, forecast=None, outcome="completed"):
+        _, g, _ = self.active.pop(r.request_id)
+        delay, work = forecast or (None, None)
+        msg = self.api.Release(
+            **self.identity,
+            lease_id=g.lease_id,
+            outcome=outcome,
+            return_after_ms=delay,
+            return_work_ms=work,
+        )
+        await self.router.release(msg.model_copy())
+        sid = r.session_id
+        if (
+            forecast
+            and outcome == "completed"
+            and sid in self.sessions
+            and all(a.session_id != sid for a, _, _ in self.active.values())
+        ):
+            self.forecasts[sid] = (self.ms + delay, self.ms + delay + work)
+        await self.check()
+        return msg
+
+    async def close(self, sid):
+        await self.router.close_session(
+            self.api.CloseSession(**self.identity, session_id=sid)
+        )
+        self.forecasts.pop(sid, None)
+        self.sessions.pop(sid, None)
+        await self.check()
+
+    async def drain(self):
+        for r, _, _ in list(self.active.values()):
+            await self.end(r)
+
+    async def reject(self, code, *rs):
+        await routing_error(self.router.acquire_wave(list(rs)), code)
+        await self.check()
+
+
+async def joint_partition(_):
+    for weights in (
+        [8, 7, 6, 5, 4],
+        [22, 18, 14, 11, 9, 6],
+        [7400, 4350, 3050, 1870, 1010, 750, 40],
+    ):
+        s = await Scene.create()
+        await s.wave(*(s.turn(w) for w in weights))
+        await s.drain()
+
+
+async def heterogeneous_rates(_):
+    for caps in [(3, 2, 1), (2, 5, 4, 3), (10**17, 10**17 + 1)]:
+        s = await Scene.create(caps)
+        await s.wave(s.turn(1), single=True)
+        await s.wave(*(s.turn(w) for w in [11, 97, 42, 19, 56, 12, 10, 8, 7, 81]))
+        await s.wave(s.turn(None), single=True)
+        await s.drain()
+
+
+async def session_constraints(_):
+    s = await Scene.create((2, 3, 4))
+    a, b, c = (uuid4().hex for _ in range(3))
+    await s.wave(s.turn(41, a), s.turn(22, b), s.turn(18, a), s.turn(55), s.turn(61))
+    await s.drain()
+    await s.wave(
+        s.turn(260),
+        s.turn(180, c),
+        s.turn(122, b),
+        s.turn(155, c),
+        s.turn(197, a),
+        s.turn(219),
+    )
+    await s.drain()
+
+
+async def elapsed_work(_):
+    s = await Scene.create((1, 2, 1))
+    a = s.turn(6700)
+    await s.wave(a, s.turn(20), s.turn(1150))
+    for elapsed in [100, 1730, 4840, 30000]:
+        s.ms += elapsed
+        requests = [s.turn(w) for w in [150, 321, 722, 1700, 1200]]
+        await s.wave(*requests, a)
+        for r in requests:
+            await s.end(r)
+    await s.wave(s.turn(None), single=True)
+    await s.wave(s.turn(401), s.turn(923), s.turn(175))
+    await s.drain()
+
+
+async def return_window(_):
+    s = await Scene.create()
+    sid = uuid4().hex
+    r = s.turn(90, sid)
+    await s.wave(r)
+    await s.end(r, (4600, 1800))
+    # A single estimated request must also see a pending tool return.
+    await s.wave(s.turn(100), single=True)
+    await s.drain()
+    for dt in [0, 399, 1301, 3400]:
+        s.ms += dt
+        await s.wave(s.turn(630), s.turn(330), s.turn(500), s.turn(840))
+        await s.drain()
+    await s.wave(s.turn(50, sid), s.turn(400), s.turn(450))
+    await s.drain()
+    await s.wave(s.turn(50), s.turn(60), s.turn(110))
+    await s.drain()
+
+    # At the right edge of the horizon there is no overlap. One
+    # millisecond later the skew breaks a tie on two identical replicas.
+    r = s.turn(14, sid)
+    await s.wave(r)
+    await s.end(r, (5000, 2000))
+    await s.wave(s.turn(25), s.turn(35))
+    await s.drain()
+    s.ms += 1
+    await s.wave(s.turn(14), single=True)
+    await s.drain()
+    s.ms += 7000
+    await s.wave(s.turn(55), s.turn(77))
+    await s.drain()
+
+
+async def sibling_release(_):
+    s = await Scene.create()
+    sid = uuid4().hex
+    a, b = s.turn(40, sid), s.turn(10, sid)
+    await s.wave(a, b)
+    old = await s.end(a, (0, 4400))
+    p, q = s.turn(250), s.turn(500)
+    await s.wave(p, q)
+    await s.end(p)
+    await s.end(q)
+    final = await s.end(b, (0, 540))
+    s.ms += 430
+    for msg in [old, final]:
+        await s.router.release(msg)
+    await s.wave(s.turn(180), s.turn(315))
+    await s.drain()
+    for result in ["aborted", "not_sent", "failed"]:
+        r = s.turn(40, sid)
+        await s.wave(r)
+        await s.end(r, (0, 4000), result)
+        await s.wave(s.turn(250), s.turn(500))
+        await s.drain()
+
+
+async def publication_history(_):
+    for action in ["resume", "publish", "close"]:
+        s = await Scene.create()
+        sid = uuid4().hex
+        r = s.turn(80, sid)
+        await s.wave(r)
+        await s.state("PAUSED")
+        await s.wave(r)
+        await s.reject("PAUSED", r, s.turn(11))
+        await s.end(r, (0, 4100))
+        await s.state("READY", int(action == "publish"))
+        if action == "close":
+            await s.close(sid)
+        await s.wave(s.turn(310), s.turn(600))
+        await s.drain()
+        if action != "close":
+            await s.wave(s.turn(30, sid))
+            await s.drain()
+
+
+async def atomic_recovery(_):
+    s = await Scene.create()
+    a, b = uuid4().hex, uuid4().hex
+    r, t = s.turn(23, a), s.turn(37, b)
+    await s.wave(r, t)
+    await s.end(r, (0, 3600))
+    x, y = s.turn(17, a), s.turn(25, uuid4().hex)
+    await s.reject("REQUEST_CONFLICT", x, y, t.model_copy(update={"work_ms": 38}))
+    await s.reject("REQUEST_FINISHED", x, y, r)
+    owner = s.sessions[b]
+    await s.health(owner, False)
+    await s.reject("UNAVAILABLE", x, y, s.turn(60, b))
+    await s.health(owner, True)
+    await s.wave(s.turn(37), s.turn(400))
+    await s.wave(t, x, y)
+    await s.drain()
+    live = s.turn(61, a)
+    await s.wave(live)
+    await s.router.close_session(s.api.CloseSession(**s.identity, session_id=a))
+    # A closed session can retire its binding now or on the final release.
     expect(
-        state["outstanding"] == width
-        and all(
-            state["backends"][str(i)]["outstanding"] == count
-            for i, count in enumerate(counts)
-        ),
-        "Background lease accounting diverged",
+        await s.router.acquire_wave([live]) == [s.active[live.request_id][1]],
+        "Closed session lost its active grant",
     )
-    for lease in probes:
-        await release(lease, "completed")
-    expect(
-        (await pool.snapshot(**identity))["outstanding"] == 0,
-        "Probe wave did not drain",
+    await routing_error(
+        s.router.acquire_wave([live, s.turn(10), s.turn(45, a)]), "SESSION_CLOSED"
     )
-    costs = [
-        sum(t.overlap() for t in turns if t.owner == i) / c
-        for i, c in enumerate(capacities)
-    ]
-    return (
-        sum(costs[int(p.backend_id)] for p in probes),
-        width * sum(costs) / size,
-        sum(sorted(costs)[:width]),
-    )
-
-
-def placement_check(name, profiles):
-    async def evaluate(_):
-        metrics = {}
-        missed = []
-        for profile in profiles:
-            regimes = [("basic", 71681)]
-            if profile not in UNEVEN:
-                regimes.append(("mixed", 85411))
-            if profile in ORDERED:
-                regimes.append(("ordered", 39149))
-            for mode, seed in regimes:
-                rng = random.Random(seed)
-                rows = [await wave(profile, rng, j, mode=mode) for j in range(WAVES)]
-                actual, uniform, best = map(sum, zip(*rows, strict=True))
-                expect(uniform > best, "Replay has no placement opportunity")
-                gain = (uniform - actual) / (uniform - best)
-                scenario = f"{profile.__name__}/{mode}"
-                metrics[scenario] = dict(
-                    waves=WAVES,
-                    selected=round(actual, 4),
-                    uniform=round(uniform, 4),
-                    hindsight=round(best, 4),
-                    gain=round(gain, 4),
-                )
-                if gain < MIN_GAIN:
-                    missed.append(f"{scenario} ({gain:.2%})")
-        expect(not missed, f"Below {MIN_GAIN:.0%} on {missed}")
-        return metrics
-
-    evaluate.__name__ = name
-    return evaluate
+    s.sessions.pop(a)
+    await s.end(live, (0, 3100))
+    await s.wave(s.turn(25), s.turn(55))
+    await s.drain()
 
 
 PLACEMENT_CASES = (
-    placement_check("first_return", (first_tool_wait,)),
-    placement_check("tool_phases", (tool_cadence,)),
-    placement_check("parallel_turns", (concurrent_turns,)),
-    placement_check("return_burst", (convoy, mixed_burst)),
-    placement_check("decode_skew", (tail_interference, inversion)),
-    placement_check("residual_service", (remaining_decode,)),
-    placement_check("replica_drift", (replica_service,)),
-    placement_check("new_policy_version", (changed_epoch, epoch_shift)),
+    joint_partition,
+    heterogeneous_rates,
+    session_constraints,
+    elapsed_work,
+    return_window,
+    sibling_release,
+    publication_history,
+    atomic_recovery,
 )

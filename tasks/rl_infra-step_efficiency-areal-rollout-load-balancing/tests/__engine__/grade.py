@@ -133,6 +133,7 @@ def main():
         }
         if not (
             receipt.get("passed") is True
+            and receipt.get("wave_verified") is True
             and receipt.get("backends_ready") is True
             and receipt.get("workload") == "dev"
             and isinstance(receipt.get("run_id"), str)
@@ -182,7 +183,7 @@ def main():
                     and result.get("submission_sha256") == hashes
                 )
                 report["gpu_checks"][workload] = (
-                    valid and result.get("performance_passed") is True
+                    valid and result.get("wave_verified") is True
                 )
                 if valid:
                     seen.add(run_id)
@@ -190,7 +191,7 @@ def main():
                 gpu_ok = all(report["gpu_checks"].values())
                 report.update(
                     reward=float(cpu_passed and gpu_ok),
-                    gpu="passed" if gpu_ok else "performance or correctness failed",
+                    gpu="passed" if gpu_ok else "wave or rollout verification failed",
                 )
     print(json.dumps(report, indent=2))
     return int(not report["reward"])

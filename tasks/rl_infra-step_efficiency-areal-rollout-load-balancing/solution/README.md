@@ -1,6 +1,6 @@
 # AReaL rollout load balancing
 
-[Participant instructions](../instruction.md) · [Correctness checks](../tests/__engine__/routing_cases.py) · [Incident replays](../tests/__engine__/incidents.py) · [Integration checks](../tests/__engine__/boundaries.py) · [Placement profiles](../tests/__engine__/placement.py) · [Calibration](CALIBRATION.md)
+[Participant instructions](../instruction.md) · [Correctness checks](../tests/__engine__/routing_cases.py) · [Incident replays](../tests/__engine__/incidents.py) · [Integration checks](../tests/__engine__/boundaries.py) · [Placement oracle](../tests/__engine__/placement.py) · [Calibration](CALIBRATION.md)
 
 ## Run with Harbor
 
@@ -25,11 +25,11 @@ The verifier evaluates all CPU cases. The five [safety groups](../tests/__engine
 preserve the individual incident checks. Eight placement cases and three
 [closed-loop cases](../tests/__engine__/continuous.py) measure scheduling.
 Passing all safety groups and completing the public run on the same
-source enables independent public and held-out GPU verification. A
-performance miss in one workload does not suppress the other. Each GPU
-check needs both the [performance criteria](../environment/pilot/traffic.py)
-and the Megatron/AWEX training checks. A matching public run is a
-prerequisite, never a substitute for the verifier's measurements.
+source enables independent public and held-out GPU verification. Each GPU workload requires the exact
+peak in two live probes with opposite busy replicas, correct token and
+lease accounting in the three-turn replay, and the Megatron/AWEX checks.
+The public run only establishes eligibility. Both workloads run again
+in the verifier. Measured latency and utilization are diagnostics.
 
 RewardKit writes `reward` (all checks pass) and `score` (fraction passed across
 16 CPU checks and two verifier GPU workloads) to `/logs/verifier/reward.json`.
@@ -63,12 +63,53 @@ bash tests/test.sh
 
 For a CPU-only comparison, run the following command before and after
 applying the patch. The starter should pass 0/16 and the reference 16/16.
-The JSON report includes selected, uniform and hindsight costs for passing
-checks. Failed placement checks list the regimes below the threshold. This diagnostic does not issue
-a Harbor reward.
+A failed peak comparison reports the observed and optimal ratios at
+the simulated decision time. CPU-only grading does not issue a Harbor reward.
 
 ```bash
 "$BENCH_CPU_PYTHON" tests/__engine__/grade.py --cpu-only "$BENCH_SUBMISSION"
+```
+
+## Why the answer is checkable
+
+The [contract](../environment/lease-contract.md) fixes the data visible at
+one admission. Charge active work, forecasts and fixed-owner requests
+first. Merge each free session's siblings into one job. Every feasible
+solution assigns these jobs to healthy replicas. With at most ten jobs
+and four replicas there are at most 4^10 = 1,048,576 assignments.
+The objective is a rational number even when capacity ratios are close.
+
+The [reference](routing.patch) visits assignments in decreasing job size.
+It scales the ratios to a common integer denominator. Work only increases,
+so a partial peak already at or above the best complete peak cannot improve
+it. Two replicas with equal work and capacity have interchangeable
+continuations because all pinned work has already been charged. These are
+the only branches skipped. The first complete solution supplies an upper
+bound, and every improvement survives both pruning rules.
+
+The [grader](../tests/__engine__/placement.py) independently computes the
+minimum using subsets. Let D(k,S) be the least peak after distributing
+the jobs in S across the first k healthy replicas. For a single replica,
+charge all of S to that replica on top of its fixed load. For each next
+replica, try every subset T of S, including the empty set. Take the larger
+of its loaded work divided by its capacity and D(k−1,S−T), then minimize
+over T. Every allocation has exactly one such last subset. This proves
+the recurrence by induction. The grader checks feasibility and compares
+the submitted peak with that value. It carries forward the actual owners,
+so ties remain valid on subsequent turns.
+
+The [GPU probe](../environment/pilot/live_replay.py) uses a third calculation.
+On two equally fast empty replicas, the first replica's possible loads are
+the subset sums of the input. The second gets the complement. Enumerate
+those sums and minimize the larger load, then verify every generation on
+its assigned endpoint. The guarantee applies to estimated work per wave.
+A better outcome on future traffic or a faster kernel is possible.
+
+Run this extra author check on a solved tree to compare the reference and
+the grader with direct enumeration on 1,200 small inputs.
+
+```bash
+"$BENCH_CPU_PYTHON" solution/check_optimum.py "$BENCH_SUBMISSION"
 ```
 
 ## Updating the task

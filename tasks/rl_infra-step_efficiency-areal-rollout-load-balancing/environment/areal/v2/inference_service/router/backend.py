@@ -65,6 +65,7 @@ class RegisterBackends(PoolIdentity):
 
 
 class Acquire(PoolIdentity):
+    work_ms: int | None = Field(default=None, ge=1, le=1_000_000, strict=True)
     request_id: str = Field(min_length=1)
     session_id: str | None = Field(default=None, min_length=1)
 
@@ -77,6 +78,8 @@ class LeaseResponse(BaseModel):
 
 
 class Release(PoolIdentity):
+    return_after_ms: int | None = Field(default=None, ge=0, le=1_000_000, strict=True)
+    return_work_ms: int | None = Field(default=None, ge=1, le=1_000_000, strict=True)
     lease_id: str
     outcome: ReleaseOutcome
 
@@ -165,6 +168,10 @@ class BackendRegistry:
                 },
                 version=request.weight_version,
             )
+
+    async def acquire_wave(self, requests: list[Acquire]) -> list[LeaseResponse]:
+        """Place a simultaneous group of estimated turns. See lease-contract.md."""
+        raise NotImplementedError
 
     async def acquire(self, request: Acquire) -> LeaseResponse:
         async with self._lock:

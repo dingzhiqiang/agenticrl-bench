@@ -75,15 +75,15 @@ def main():
         and all((output / f"replay/busy-{index}.json").is_file() for index in (0, 1))
         and (output / "replay/paired-replay.json").is_file()
     )
-    performance_checks = {}
-    if passed:
-        from pilot.traffic import performance
-
-        metrics = json.loads((output / "replay/paired-replay.json").read_text())
-        performance_checks = performance(metrics, args.workload)
+    verified = passed and all(
+        wave["minimum_peak_ms"] == max(wave["loads_ms"]) and bool(wave["turns"])
+        for wave in (
+            json.loads((output / f"replay/busy-{index}.json").read_text())["exact_wave"]
+            for index in (0, 1)
+        )
+    )
     receipt = {
-        "performance_checks": performance_checks,
-        "performance_passed": passed and all(performance_checks.values()),
+        "wave_verified": verified,
         "workload": args.workload,
         "run_id": uuid4().hex,
         "passed": passed,
@@ -99,7 +99,7 @@ def main():
                 "output": str(output),
                 "run_id": receipt["run_id"],
                 "passed": passed,
-                "performance_checks": performance_checks,
+                "wave_verified": verified,
             }
         )
     )

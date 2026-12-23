@@ -105,6 +105,81 @@ async def wait_for_busy(http, url, inflight, tasks):
     raise RuntimeError("Could not verify the intended busy-backend starting condition")
 
 
+async def exact_wave(http, registry, identity, endpoints, reverse):
+    """Check one joint grant, then execute every reserved turn on its owner."""
+    from areal.v2.inference_service.router.backend import Acquire, CloseSession, Release
+
+    profile = Path(__file__).with_name(os.environ["BENCH_WORKLOAD"] + ".json")
+    budgets = json.loads(profile.read_text())["wave_tokens"]
+    if reverse:
+        budgets.reverse()
+    # A fixed estimate of 10 ms per token, independent of measured GPU speed.
+    costs = [10 * b for b in budgets]
+    sums = {0}
+    for cost in costs:
+        sums |= {x + cost for x in sums}
+    # Both capacities are 2, so the same numerator minimizes normalized peak.
+    optimum = min(max(x, sum(costs) - x) for x in sums)
+    requests = [
+        Acquire(
+            **identity, request_id=uuid4().hex, session_id=uuid4().hex, work_ms=cost
+        )
+        for cost in costs
+    ]
+    grants = await registry.acquire_wave([r.model_copy() for r in requests])
+    loads = [0, 0]
+    if len(grants) != len(requests) or len({g.lease_id for g in grants}) != len(
+        requests
+    ):
+        raise RuntimeError("Missing or repeated wave lease")
+    for request, grant in zip(requests, grants, strict=True):
+        k = int(grant.backend_id)
+        if (
+            k not in (0, 1)
+            or grant.backend_addr != endpoints[k]
+            or grant.weight_version != 0
+            or await registry.acquire(request) != grant
+        ):
+            raise RuntimeError("Invalid wave assignment")
+        loads[k] += request.work_ms
+    state = await registry.snapshot(**identity)
+    if max(loads) != optimum or state["outstanding"] != len(requests):
+        raise RuntimeError(f"Wave work {loads}, minimum peak {optimum}")
+
+    async def run_turn(request, grant, budget):
+        meta = await generate(
+            http,
+            grant.backend_addr,
+            f"Find 17 times 23. Request {request.session_id}",
+            budget,
+        )
+        await registry.release(
+            Release(**identity, lease_id=grant.lease_id, outcome="completed")
+        )
+        await registry.close_session(
+            CloseSession(**identity, session_id=request.session_id)
+        )
+        return {
+            "lease": grant.lease_id,
+            "backend": grant.backend_id,
+            "tokens": meta["completion_tokens"],
+        }
+
+    async with asyncio.TaskGroup() as tasks:
+        turns = [
+            tasks.create_task(run_turn(*row))
+            for row in zip(requests, grants, budgets, strict=True)
+        ]
+    if (await registry.snapshot(**identity))["outstanding"]:
+        raise RuntimeError("Wave did not drain")
+    return {
+        "loads_ms": loads,
+        "minimum_peak_ms": optimum,
+        "capacity": 2,
+        "turns": [t.result() for t in turns],
+    }
+
+
 async def busy_replica_probe(http, registry, identity, client, endpoints, busy):
     idle = 1 - busy
     long_tokens = 896 if os.getenv("BENCH_WORKLOAD") == "held-out" else 1024
@@ -151,7 +226,13 @@ async def busy_replica_probe(http, registry, identity, client, endpoints, busy):
     state = await registry.snapshot(**identity)
     if state["outstanding"] or len({e["lease"] for e in observed}) != 4:
         raise RuntimeError("Replay did not complete four distinct leases")
-    return {"busy_replica": busy, "probe_session": probe_id, "events": observed}
+    exact = await exact_wave(http, registry, identity, endpoints, busy)
+    return {
+        "exact_wave": exact,
+        "busy_replica": busy,
+        "probe_session": probe_id,
+        "events": observed,
+    }
 
 
 async def wave(args, output):

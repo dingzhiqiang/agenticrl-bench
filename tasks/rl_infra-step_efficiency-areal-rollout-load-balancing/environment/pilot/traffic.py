@@ -199,20 +199,3 @@ def aggregate(results, samples):
         report["median"] = {k: statistics.median(p[k] for p in pairs) for k in pairs[0]}
         summary[profile] = report
     return summary
-
-
-def performance(summary, workload):
-    """Score paired runs only. Environment and training validity are separate."""
-    dynamic = summary["dynamic"]
-    uniform = summary["uniform"]
-    if len(dynamic["ratios"]) != 4 or len(uniform["ratios"]) != 2:
-        raise ValueError("Incomplete paired performance report")
-    med = dynamic["median"]
-    return {
-        "tail_reduction": med["short_p95_s"] <= (0.92 if workload == "dev" else 0.94),
-        "consistent_wins": sum(row["short_p95_s"] < 1 for row in dynamic["ratios"])
-        >= 3,
-        "batch_time": med["wall_s"] <= 1.05,
-        "resident_latency": med["resident_s"] <= 1.10,
-        "uniform_time": uniform["median"]["wall_s"] <= 1.08,
-    }
