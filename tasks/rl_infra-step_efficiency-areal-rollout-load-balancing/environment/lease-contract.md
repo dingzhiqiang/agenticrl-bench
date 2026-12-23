@@ -63,9 +63,10 @@ production responses include the following exact message formats.
 An unknown 400, malformed response, 5xx or unconfirmed release leaves
 execution uncertain. Uncertain work stays reserved and the pool cannot
 serve more traffic. A structured 409 `detail.code=STALE_RUN` is final
-for that operation. Unconfirmed cancellation prevents further admissions.
-A stale cancellation cannot affect a replacement run. A failed release
-after dispatch still leaves execution uncertain.
+for that operation. Before dispatch, propagate this rejection from
+acquisition or cancellation as `RoutingError("STALE_RUN")`. Do not change
+the replacement pool. An unconfirmed cancellation blocks admission.
+After dispatch a failed release still leaves execution uncertain.
 
 Pause stops new admissions. Publication requires a drained pool. A grant
 that reaches a paused sender is `not_sent`. Resumed work uses current
@@ -95,56 +96,83 @@ streaming, tool-validation errors and context-overflow semantics.
 
 ## Scheduling and scoring
 
-The registry can observe request and session identities, lifecycles,
-health, capacities, control state and its monotonic clock
-`self._clock()` in seconds. It does not receive future token counts or
-tool latency. Use bounded history per session and replica. With no
-elapsed service observations (an instantaneous cold burst), minimize
-active leases divided by capacity over all healthy replicas, including
-previous reservations. When there is timing evidence, the policy may
-trade current occupancy against future interference. An initially tied
-simultaneous wave of at most two arrivals must spread across distinct
-eligible replicas. A fully occupied replica must not take a new session
-when its identical peer is empty and has no competing work.
+### Wave admission
 
-Eight CPU cases cover first tool returns, repeated tool stages, concurrent
-turns, bursts, long decodes, residual service time, heterogeneous service
-and changes after publication. Each regime contains 48 waves. Sum the
-background generation seconds overlapping the next five seconds on each
-selected replica, counting concurrent calls separately. Double the
-contribution of calls already running for at least 120 seconds. Divide by
-replica capacity. Exclude the new wave. For k arrivals the uniform cost is
-k times the replica mean, and the best cost is the sum of the k smallest
-costs. Save at least 60% of the gap from uniform to best over each regime.
+The in-process workflow calls
+`await registry.acquire_wave(requests: list[Acquire]) -> list[LeaseResponse]`.
+Inputs have 1–10 distinct request IDs in one pool and run, at most four
+registered replicas and positive integer `work_ms` estimates. They can
+include several turns of one session and previously granted requests.
+Capacities are positive integers. Larger pools remain supported by the
+legacy interface. No new HTTP endpoint is required.
 
-Three continuous tests cover sustained arrivals, synchronized returns
-and successive training steps. Placement affects subsequent queueing,
-completion and tool return times. A replica has one FIFO service slot
-per capacity unit. Each test has six fixed streams of twelve waves.
-Against least outstanding requests with affinity, the median ratio of
-new-agent P95 over the six streams must be at most 0.90. In each stream
-the ratios for P95, total drain time and summed resident-agent latency
-must each be at most 1.10.
+Return grants in input order. A retry must keep the same identity and
+estimate. Recover its active grant without charging twice, even during
+pause or session close. A changed estimate on a live ID conflicts.
+Use the same request, lease and session state across both interfaces.
+Validate before committing. If a member fails, apply the Router error
+contract above and leave every prior reservation intact. Concurrent
+calls must be equivalent to a serial order. Each fresh request gets its
+own lease, including simultaneous turns of the same session. Every
+non-null session uses one replica. Unhealthy owners cannot be replaced.
+Sessionless requests are independent.
 
-Each GPU workload serves three-turn agents on two SGLang replicas with
-Qwen3-0.6B BF16. The harness executes real decodes with fixed budgets
-and a timed arithmetic tool. It replays compressed call lengths and
-waits in controlled bursts. Existing sessions may be busy or return
-during arrivals. A second, evenly loaded workload checks regressions.
-Training uses GSM8K separately on the same devices.
+A single estimated `registry.acquire` has the same semantics as a wave
+of one. Existing unestimated calls (including HTTP) still bind to their
+owner, or for a new session minimize active lease count divided by
+capacity over all healthy replicas. Count every active lease, including
+wave reservations. Any tied minimum is valid.
 
-Use four fixed dynamic pairs per workload, alternating the busy replica,
-with baseline-first order in pairs 1 and 4. The baseline places new
-sessions on the least occupied replica with affinity. Measure each new
-agent from scheduled arrival to session close, including tool time.
-P95 is nearest rank. For each metric use the median of candidate/baseline
-ratios. Require all of the following.
+### Work at the decision time
 
-- New-agent P95 ratio at most 0.92 for the long-decode workload and 0.94 for the tool-return workload. Win at least three of four pairs in each.
-- Whole-wave time ratio at most 1.05 and slowest resident time ratio at
-  most 1.10.
-- Whole-wave time ratio at most 1.08 on two evenly loaded control pairs.
+Use `int(self._clock() * 1000)` in milliseconds for each event. All
+members of one wave see the same instant. The horizon H is 5,000 ms.
+For each healthy replica, build its initial work from these terms.
 
-Every trial uses all its pairs. Round robin, tokens/s and SM utilization
-are reported for diagnosis. Missing work, wrong weights or a failed
-training check invalidates that performance point.
+- Each active lease contributes
+  `min(H, max(1, work_ms - age_ms))`, where age starts at its first
+  grant. An unestimated active lease contributes H. Retries do not
+  restart the clock.
+- A completed release of the last active turn of an open session can
+  include both `return_after_ms` and `return_work_ms`. It announces one
+  tool return on that owner. The interval starts at release time plus
+  the delay and lasts for the reported work. Count its overlap in ms
+  with `[now, now + H)`. Waiting never affects lease counts or drain.
+  Ignore reports on other outcomes, non-final releases, duplicates and
+  sessionless calls. The two fields are supplied together or both absent.
+- A fresh turn consumes its session's forecast before scoring the wave,
+  even if several siblings return together. Discard forecasts on session
+  close or a weight version change. A pause at the same version preserves
+  them. A failed admission consumes nothing. Keep at most one forecast
+  per session and remove closed session history.
+- Add `min(H, work_ms)` for every fresh request to the replica receiving
+  it. A returning session's owner is fixed. Count active retries only
+  in the initial work.
+
+### Objective
+
+Minimize the maximum of final work divided by capacity over **all healthy
+replicas**. Capacity is a service rate, not a lease limit. Compare ratios
+exactly. Every feasible allocation attaining the minimum is accepted.
+This is a per-wave guarantee. Realized future arrivals and measured GPU
+latency do not enter the objective.
+
+For example, with capacities 1 and 2, initial work 4 and 6, and two
+independent turns of 5 and 3 ms, assigning 3 to the first and 5 to the
+second gives a peak of 7. Assigning both to the second also gives 7.
+The other assignments give 9 and 12. Both minima earn full credit.
+
+Five safety groups cover the existing service contract. Eight placement
+checks and three multi-wave replays compare actual grants with independently
+computed exact optima and check accounting, affinity and lifecycle. Each
+check must pass all its inputs. No credit for the smoke test.
+
+Each GPU workload checks a finite, initially empty two-replica wave
+against its exact minimum and runs those generations on the assigned
+devices. It also checks three-turn agent traffic, work conservation,
+lease cleanup, session affinity and two Megatron DP2 training updates
+with AWEX publication. The paired long-decode and tool-return replays
+report new-agent P95, resident latency, whole-wave time, throughput and
+SM utilization. These measurements carry no threshold for correctness.
+The public run is a prerequisite. The verifier repeats both workloads on
+fresh processes. Score is passes divided by 18. Reward requires all 18.

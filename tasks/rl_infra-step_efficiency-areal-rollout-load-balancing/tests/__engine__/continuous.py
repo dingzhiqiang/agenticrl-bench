@@ -1,233 +1,105 @@
-"""Discrete-event serving. A decision changes queueing and the next arrival."""
+"""Closed-loop sequences with explicit estimates, real releases and retries."""
 
-import heapq
-import itertools
-import math
+import asyncio
 import random
-import statistics
+from copy import copy
+from itertools import permutations
 from uuid import uuid4
 
-from replay import expect, new_pool
+from placement import Scene
+from replay import Regression, expect
 
 
-# Six consecutive inference calls, quantized into (tokens, tool ticks).
-TRACE = (
-    [(16, 90), (16, 10), (16, 19), (16, 14), (16, 8), (18, 9)],
-    [(16, 6), (16, 7), (18, 8), (17, 13), (45, 6), (16, 5)],
-    [(16, 4), (16, 6), (16, 32), (16, 6), (38, 11), (16, 12)],
-    [(16, 90), (26, 14), (27, 9), (48, 11), (22, 6), (27, 12)],
-    [(33, 28), (22, 13), (24, 22), (16, 14), (16, 8), (16, 62)],
-)
-
-
-def traffic(profile, rng, epoch, slots):
-    # label, start, sequence of (preceding tool time, service time).
-    # The first cohort represents bound prefixes restored at step entry.
-    residents = []
-    arrivals = []
-    for i in range(slots):
-        if profile == "stream":
-            row = [(0, rng.uniform(19, 24)), (0.6, 0.9), (0.5, 0.7)]
-        elif profile == "fan_in":
-            row = [(0, 1.2), (1.1, rng.uniform(15, 21)), (0.6, 0.75)]
-        elif epoch % 2:
-            row = [(0, 1.1), (0.85, rng.uniform(19, 23)), (0.65, 1.1)]
-        else:
-            row = [(0, rng.uniform(19, 25)), (0.45, 1.2), (1, 1)]
-        residents.append((f"owner-{i}", 0, row))
-    n = slots * rng.randint(4, 6)
-    for i in range(n):
-        if profile == "stream":
-            start = 2 + i * 10 / n
-        elif profile == "fan_in":
-            start = 1.25 + (i // max(2, slots)) * 0.32
-        else:
-            start = (1.2 if epoch % 2 else 2) + (i / n) ** 2 * 10
-        row = [
-            (rng.uniform(0.15, 1.1), rng.uniform(0.35, 1.15))
-            for _ in range(rng.randint(3, 5))
+async def continuous_arrivals(_):
+    rng = random.Random(7101)
+    s = await Scene.create((3, 1, 2, 4))
+    users = [uuid4().hex for _ in range(9)]
+    for step in range(42):
+        s.ms += rng.choice([1, 181, 490, 715, 1060, 2700])
+        for r, _, _ in list(s.active.values()):
+            if rng.random() < 0.55:
+                await s.end(r, (rng.randrange(6200), rng.randrange(1, 9300)))
+        group = [
+            s.turn(rng.randrange(1, 7500), rng.choice(users + [None] * 5))
+            for _ in range(1 + step % 6)
         ]
-        if profile == "steps":
-            rate = (36, 41, 32, 38)[epoch // 3]
-            seq = rng.choice(TRACE)
-            row = [(g / rate, n / rate) for n, g in seq[: rng.randint(3, 6)]]
-        arrivals.append((f"job-{i}", start + rng.uniform(0, 0.08), row))
-    return residents, arrivals
+        if s.active and step % 3 == 1:
+            group.insert(0, next(iter(s.active.values()))[0])
+        await s.wave(*group, single=len(group) == 1)
+    await s.drain()
+    for sid in users:
+        await s.close(sid)
 
 
-async def simulate(profile, seed, candidate):
-    from areal.v2.inference_service.router.backend import (
-        BackendRegistry,
-        Acquire,
-        Release,
-        CloseSession,
-        SetPoolState,
-    )
-
-    rng = random.Random(seed)
-    now = 500.0
-    slots = 1 + seed % 2
-    if candidate:
-        registry = BackendRegistry()
-        registry._clock = lambda: now
-        pool, identity = await new_pool((slots, slots), registry=registry)
-    latencies = []
-    makespan = 0
-    resident_wall = 0
-    calls = 0
-    expected = 0
-    # One continuous pool, many waves. At a boundary only drained work can
-    # publish. All agents already in the pool retain their earlier decisions.
-    for epoch in range(12):
-        version = 7 + epoch // 3 if profile == "steps" else 7
-        if candidate and profile == "steps" and epoch and epoch % 3 == 0:
-            for state, ver, seq in [
-                ("PAUSED", version - 1, epoch * 2),
-                ("READY", version, epoch * 2 + 1),
-            ]:
-                await pool.set_state(
-                    identity["pool_id"],
-                    SetPoolState(
-                        run_id=identity["run_id"],
-                        state=state,
-                        control_seq=seq,
-                        weight_version=ver,
-                    ),
-                )
-        hot = (epoch + seed) % 2
-        residents, arrivals = traffic(profile, rng, epoch, slots)
-        epoch_start = now
-        counts = [0, 0]
-        available = [[now] * slots for _ in counts]
-        owner = {}
-        agenda = []
-        serial = itertools.count()
-
-        def enqueue(at, finish, job, j, lease):
-            heapq.heappush(
-                agenda, (at, 0 if finish else 1, next(serial), job, j, lease)
-            )
-
-        for label, start, row in residents + arrivals:
-            enqueue(now + start, False, (uuid4().hex, label, now + start, row), 0, None)
-            expected += len(row)
-        while agenda:
-            now, kind, _, job, j, lease = heapq.heappop(agenda)
-            sid, label, opened, row = job
-            initial = j == 0 and label.startswith("owner")
-            if kind == 0:
-                k = owner[sid]
-                counts[k] -= 1
-                if candidate:
-                    await pool.release(
-                        Release(
-                            **identity, lease_id=lease.lease_id, outcome="completed"
-                        )
-                    )
-                if j + 1 < len(row):
-                    enqueue(now + row[j + 1][0], False, job, j + 1, None)
-                else:
-                    if candidate:
-                        await pool.close_session(
-                            CloseSession(**identity, session_id=sid)
-                        )
-                    if label.startswith("owner"):
-                        resident_wall += now - opened
-                    else:
-                        latencies.append(now - opened)
-                continue
-            outage = (
-                profile == "steps"
-                and j == 0
-                and not initial
-                and epoch % 4 == 1
-                and now - epoch_start < 2.2
-            )
-            if candidate:
-                if outage:
-                    await pool.update_health(
-                        **identity, backend_id=str(hot), healthy=False
-                    )
-                if initial:
-                    await pool.update_health(
-                        **identity, backend_id=str(1 - hot), healthy=False
-                    )
-                lease = await pool.acquire(
-                    Acquire(**identity, session_id=sid, request_id=uuid4().hex)
-                )
-                if initial:
-                    await pool.update_health(
-                        **identity, backend_id=str(1 - hot), healthy=True
-                    )
-                if outage:
-                    await pool.update_health(
-                        **identity, backend_id=str(hot), healthy=True
-                    )
-                k = int(lease.backend_id)
-                expect(not outage or k != hot, "Used unhealthy replica")
-                expect(
-                    k in (0, 1) and lease.weight_version == version,
-                    "Unknown replica or wrong version",
-                )
-            else:
-                k = owner.get(
-                    sid,
-                    hot
-                    if initial
-                    else 1 - hot
-                    if outage
-                    else counts.index(min(counts)),
-                )
-            expect(
-                (not initial or k == hot) and owner.setdefault(sid, k) == k,
-                "Moved a bound session",
-            )
-            counts[k] += 1
-            calls += 1
-            # A fixed number of non-preemptive FIFO service slots per replica.
-            free = heapq.heappop(available[k])
-            done = max(now, free) + row[j][1]
-            heapq.heappush(available[k], done)
-            enqueue(done, True, job, j, lease)
-        expect(counts == [0, 0] and calls == expected, "Lost or duplicated work")
-        if candidate:
-            expect(
-                (await pool.snapshot(**identity))["outstanding"] == 0,
-                "Leases did not drain",
-            )
-        makespan += now - epoch_start
-        now += rng.uniform(0.4, 2)
-    return (
-        sorted(latencies)[math.ceil(0.95 * len(latencies)) - 1],
-        makespan,
-        resident_wall,
-        calls,
-    )
-
-
-def sequence(name, profile):
-    async def evaluate(_):
-        rows = []
-        for seed in (403, 1808, 3519, 5702, 6811, 7924):
-            base = await simulate(profile, seed, False)
-            actual = await simulate(profile, seed, True)
-            expect(actual[3] == base[3], "Service budgets changed")
-            rows.append(
-                [round(a / b, 5) for a, b in zip(actual[:3], base[:3], strict=True)]
-            )
-        expect(
-            statistics.median(p for p, _, _ in rows) <= 0.90
-            and all(max(p, t, r) <= 1.10 for p, t, r in rows),
-            f"P95, drain and resident ratios vs least outstanding: {rows}",
+async def synchronized_returns(_):
+    s = await Scene.create((1, 2, 1))
+    for step in range(6):
+        ids = [uuid4().hex for _ in range(6)]
+        requests = [s.turn(200 + i * 35, sid) for i, sid in enumerate(ids)]
+        await s.wave(*requests)
+        for i, r in enumerate(requests):
+            s.ms += 90
+            await s.end(r, (5300 - 90 * i, 400 + i * 320))
+        for wait in [0, 490, 1460, 2200]:
+            s.ms += wait
+            await s.wave(*(s.turn(w) for w in (408, 733, 1270, 1960, 323)))
+            await s.drain()
+        s.ms += 610
+        await s.wave(
+            *(s.turn(90 + i * 41, sid) for i, sid in enumerate(ids)),
+            s.turn(938),
+            s.turn(697),
         )
-        return rows
+        await s.drain()
+        for sid in ids:
+            await s.close(sid)
+        s.ms += step * 20
 
-    evaluate.__name__ = name
-    return evaluate
+
+async def concurrent_publication(_):
+    s = await Scene.create((1, 1, 2))
+    sid = uuid4().hex
+    for epoch in range(6):
+        common = s.turn(360, sid)
+        batches = [
+            [s.turn(124 + i), common, s.turn(535 - 10 * i), s.turn(200 + i)]
+            for i in range(3)
+        ]
+        responses = await asyncio.gather(
+            *(
+                s.router.acquire_wave([r.model_copy() for r in batch])
+                for batch in batches
+            )
+        )
+        # Overlapping waves may commit in any serial order, including different ties.
+        for order in permutations(range(len(batches))):
+            after = copy(s)
+            for name in ("issued", "active", "sessions", "forecasts"):
+                setattr(after, name, getattr(s, name).copy())
+            try:
+                for i in order:
+                    after.accept(batches[i], responses[i])
+            except Regression:
+                continue
+            s = after
+            break
+        else:
+            raise Regression("No legal serial order for the concurrent grants")
+        s.router._clock = lambda: (s.ms + 0.01) / 1000
+        await s.check()
+        expect(len(s.active) == 10, "Shared request acquired more than once")
+        await s.state("PAUSED")
+        await s.wave(*batches[0])
+        await s.drain()
+        await s.state("READY", 1)
+        owner = s.sessions[sid]
+        await s.health(owner, False)
+        await s.reject("UNAVAILABLE", s.turn(93), s.turn(29, sid))
+        await s.wave(s.turn(123), s.turn(184), s.turn(67))
+        await s.health(owner, True)
+        await s.wave(s.turn(880, sid), s.turn(240), s.turn(400))
+        await s.drain()
+        s.ms += 200 * epoch
 
 
-CONTINUOUS = (
-    sequence("continuous_arrivals", "stream"),
-    sequence("synchronized_returns", "fan_in"),
-    sequence("training_steps", "steps"),
-)
+CONTINUOUS = (continuous_arrivals, synchronized_returns, concurrent_publication)

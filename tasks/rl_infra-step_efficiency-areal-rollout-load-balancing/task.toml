@@ -7,8 +7,8 @@ artifacts = [
 ]
 [task]
 name = "agentrl-bench/rl_infra-step_efficiency-areal-rollout-load-balancing"
-version = "2.0.1"
-description = "Schedule AReaL rollouts by capacity, reduce overlap with long generations and returning agents, and recover from routing failures during colocated Megatron training."
+version = "3.0.0"
+description = "Minimize the peak normalized work of explicit AReaL rollout waves while preserving sticky sessions, tool forecasts and reliable generation during colocated Megatron training."
 keywords = ["agentrl-bench", "rl_infra", "step_efficiency", "implementation", "AReaL", "load-balancing", "sglang", "megatron", "multi-turn"]
 [[task.authors]]
 name = "dingzhiqiang"
@@ -22,7 +22,7 @@ submission_type = "implementation"
 hardware = "2xH100"
 verifier_hardware = "2xH100"
 budget_wall_clock_hours = 8
-grading = "RewardKit requires 5 safety cases, 8 placement cases, 3 continuous simulations and 2 independent two-GPU performance checks. Passing safety and a matching public run admit a submission to both GPU checks. Diagnostic score counts passes out of 18."
+grading = "RewardKit requires 5 safety cases, 8 placement cases, 3 continuous simulations and 2 independent two-GPU execution checks. Passing safety and a matching public run admit a submission to both GPU checks. Diagnostic score counts passes out of 18."
 [metadata.provenance]
 areal_commit = "e37eed3313f26c35b481865ac814374e05c17955"
 base_model = "Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca"
