@@ -289,6 +289,153 @@ async def live_migration(http, registry, identity, client, endpoints, busy):
     )
 
 
+async def planned_group(http, registry, identity, client, endpoints, busy):
+    """Execute two complete lanes around a synchronized external tool batch."""
+    from areal.v2.inference_service.router.backend import Acquire, Release
+    from areal.v2.inference_service.router.horizon import plan
+
+    held = os.environ["BENCH_WORKLOAD"] == "held-out"
+    work = [10, 10, 6] if held else [12, 12]
+    ids = [uuid4().hex for _ in work]
+    if busy:
+        work.reverse()
+    start = [0, 0]
+    if not held:
+        start[busy] = 12
+    first = dict(
+        v=0,
+        width=12 if held else 18,
+        busy=start,
+        pending=0,
+        consume=False,
+        arrivals={s: [2, False] for s in ids},
+    )
+    last = dict(
+        v=0,
+        width=16 if held else 12,
+        busy=[0, 0],
+        pending=0,
+        consume=True,
+        arrivals={s: [w, True] for s, w in zip(ids, work, strict=True)},
+    )
+    group = uuid4().hex
+    state = dict(
+        rate=[1, 1],
+        memory=[2, 2],
+        cache=[[], []],
+        version=0,
+        budget=1,
+        batch=len(ids),
+        lag=0,
+        issued=0,
+        history=[],
+        agents={s: [group, None, 1, [4, 4]] for s in ids},
+        paths=[[1, [first, last]]],
+    )
+    prompts = {
+        s: f"Agent {s}. "
+        + ("Use the tool value to check your final answer. " * 12)
+        + f"Calculate {13 + i} times 17."
+        for i, s in enumerate(ids)
+    }
+    events = []
+    placements = {}
+    for step, stage in enumerate((first, last)):
+        lanes = plan(json.loads(json.dumps(state)))
+        if (
+            not isinstance(lanes, list)
+            or len(lanes) != 2
+            or any(not isinstance(lane, list) for lane in lanes)
+        ):
+            raise RuntimeError("Invalid plan")
+        ordered = [s for lane in lanes for s in lane]
+        if sorted(ordered) != sorted(ids):
+            raise RuntimeError("The complete group is feasible and must run")
+        destinations = [str(k) for k, lane in enumerate(lanes) for _ in lane]
+        requests = [
+            Acquire(
+                **identity,
+                session_id=s,
+                request_id=uuid4().hex,
+                work_ms=stage["arrivals"][s][0],
+                prefill_ms={"0": 4, "1": 4},
+            )
+            for s in ordered
+        ]
+        grants = await registry.acquire_planned(
+            [r.model_copy(deep=True) for r in requests], destinations.copy()
+        )
+        assigned = {}
+        for s, r, g, k in zip(ordered, requests, grants, destinations, strict=True):
+            if (
+                g.backend_id != k
+                or g.backend_addr != endpoints[int(k)]
+                or g.weight_version != 0
+                or g != await registry.acquire(r)
+            ):
+                raise RuntimeError("Incorrect planned lease")
+            if step and placements[s] != k:
+                raise RuntimeError("A plan with zero additional migration cost exists")
+            placements[s] = k
+            assigned[s] = g
+        # Completing every member needs all first turns now. In the final
+        # phase the minimum possible maximum is 12 or 16, attained with no moves.
+        for k, lane in enumerate(lanes):
+            ticks = stage["busy"][k] + sum(
+                stage["arrivals"][s][0] + (0 if step else 4) for s in lane
+            )
+            if ticks > stage["width"]:
+                raise RuntimeError("Missed the group deadline")
+
+        async def issue(k, lane):
+            for s in lane:
+                g = assigned[s]
+                meta = await generate(
+                    http,
+                    endpoints[k],
+                    prompts[s],
+                    stage["arrivals"][s][0] * 4,
+                    audit=True,
+                )
+                await registry.release(
+                    Release(**identity, lease_id=g.lease_id, outcome="completed")
+                )
+                prompts[s] += (
+                    "\n"
+                    + meta["excerpt"]
+                    + f"\nTool result: {(13 + ids.index(s)) * 17}. Finish."
+                )
+                events.append(
+                    dict(
+                        stage=step,
+                        backend=k,
+                        session=s,
+                        lease=g.lease_id,
+                        tokens=meta["completion_tokens"],
+                        cached=meta.get("cached_tokens"),
+                    )
+                )
+
+        await asyncio.gather(*(issue(k, lane) for k, lane in enumerate(lanes)))
+        if (await registry.snapshot(**identity))["outstanding"]:
+            raise RuntimeError("Planned group left outstanding work")
+        if not step:
+            await asyncio.sleep(0.03)
+            state.update(
+                paths=[[1, [last]]],
+                cache=lanes,
+                issued=len(ids),
+                history=[[s, uuid4().hex, True, [0] * 8] for s in ids],
+            )
+            for s, k in placements.items():
+                state["agents"][s][1] = int(k)
+    if len({e["lease"] for e in events}) != 2 * len(ids):
+        raise RuntimeError("Repeated generation")
+    for s in ids:
+        await client.close_session(http, s)
+    return dict(events=events, groups=1, deadline=first["width"] + last["width"])
+
+
 async def busy_replica_probe(http, registry, identity, client, endpoints, busy):
     idle = 1 - busy
     long_tokens = 896 if os.getenv("BENCH_WORKLOAD") == "held-out" else 1024
@@ -337,6 +484,9 @@ async def busy_replica_probe(http, registry, identity, client, endpoints, busy):
         raise RuntimeError("Replay did not complete four distinct leases")
     exact = await exact_wave(http, registry, identity, endpoints, busy)
     return {
+        "planned_group": await planned_group(
+            http, registry, identity, client, endpoints, busy
+        ),
         "exact_wave": exact,
         "migration": await live_migration(
             http, registry, identity, client, endpoints, busy

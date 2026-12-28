@@ -21,7 +21,7 @@ their own virtual environment. The participant receives the round-robin starter
 in `/app/submission`, a read-only GPU runner and a round-robin comparison
 runtime. The oracle applies the reference patch and runs the public recipe.
 Harbor transfers the submitted source and public receipt to the verifier.
-The verifier runs 31 checks in fresh processes and groups them into
+The verifier runs 37 checks in fresh processes and groups them into
 [ten CPU scenarios](../tests/__engine__/groups.py). Seven individual checks
 cover the safety prerequisites for running submitted code on GPUs. The
 public run must also pass with a matching submitted source digest. It
@@ -70,7 +70,124 @@ the simulated decision time. CPU-only grading does not issue a Harbor reward.
 "$BENCH_CPU_PYTHON" tests/__engine__/grade.py --cpu-only "$BENCH_SUBMISSION"
 ```
 
-## Exact optimum and scope
+## Why the controller has an exact answer
+
+The [window contract](../environment/lease-contract.md#training-windows)
+defines a finite distribution of potential tool runs. A policy never
+receives the realized path index. At the first stage the same action must
+work on every path. Executing a turn can reveal both its length and
+whether the session ends. Deferring it reveals neither and can shift
+later tool events. A policy can use the resulting observations only on
+subsequent decisions.
+
+**Feasibility.** At a decision, every ready session is either deferred
+or placed in one ordered replica queue. Each choice determines the
+owner changes, credit use and prefix state. The service time of each
+turn is fixed on each possible path. A choice is admissible only if
+every lane fits on every path that is still possible. Empty service is
+always allowed. Finite memory and a shared budget apply across stages.
+
+**Objective.** For each path count the consumed groups, negate the sum
+of their finish times including the specified miss penalties, count the
+served turns, negate the prefill work and negate migrations. Compare
+these five-component vectors lexicographically after summing over paths
+with their integer weights. Normalizing by the constant sum of weights
+would preserve every comparison. A group remains pending until a
+consume boundary. The oldest adopted token in any member determines
+eligibility there. A later publication cannot undo a consumed group.
+
+**Induction.** For a fixed history let S be the compatible paths. At
+the last decision, trying every admissible set of lanes and taking the
+best weighted vector is exact. Earlier, fix one common action and split
+S by the observations it produces and the next visible inputs. Within
+each class the next action must be common. Across classes the controller
+can act independently. By induction each class has an attainable best
+continuation. Lexicographic order is preserved by addition, so using
+each of those continuations attains the best sum for this action. Taking
+the maximum over common actions gives the optimum for S. The empty
+action and finite horizon make this recursion well-defined. This
+argument does not presume that future requests are known.
+
+The [reference](routing.patch) enumerates destination choices and
+permutations within lanes. The state records queue progress, tool
+delays, remaining credits and moves, ordered resident prefixes, owners,
+the oldest valid versions, completions and groups already consumed.
+The controller sees first release and every actual service time. Thus
+for a previously served turn its nominal position is reconstructible
+from observed release gaps and actual service stages. The stored
+offset does not reveal an unobserved outcome. Cache eviction and
+admission use only the public state.
+
+The [independent verifier](../tests/__engine__/window_oracle.py) instead
+enumerates partial permutations of session IDs with queue dividers. It
+rebuilds execution from the original releases and the complete action
+log on each path. It compares the best value extending the submitted
+first action with the unrestricted optimum. No tie-breaking rule or
+particular solver is required.
+
+For n ready sessions and m replicas there are at most
+`sum(P(n,k) * C(k+m-1,m-1), k=0..n)` ordered partial schedules. Each
+term selects and orders k distinct sessions and divides them into m
+possibly empty lanes. The horizon is at most three stages and four
+possible paths. An action is checked against every compatible path
+before optimizing the branches. Averaging independent perfect-future
+answers would give the controller information it cannot observe.
+
+### A case where balancing this wave loses a group
+
+Two unit-rate replicas start with 12 and 0 busy ticks. Both agents in
+a group have a two-tick turn plus four ticks of cold prefill. Stage one
+lasts 18 ticks. Each agent returns for 12 ticks in stage two, which
+lasts 12 ticks. At most one may move and moving costs four ticks.
+Sending both to the idle replica balances stage one at 12 and 12.
+Neither keeping both there nor moving one can finish both returns by
+the deadline. Splitting the initial pair gives 18 and 6, retains two
+hits and finishes the group at tick 30. This attains the group-count
+upper bound of one and the earliest possible finish.
+
+### What the GPU checks prove
+
+The [live runner](../tests/__image__/pilot/live_replay.py) checks that
+the submitted plan drives real leases and SGLang generation across two
+tool stages in both replica orientations. The dev window uses the
+example above. Held-out has three sessions with final service times
+10, 10 and 6 on two replicas and a width of 16. Serving all three
+requires separating the long turns and pairing one with the short
+turn. No schedule can beat 16, and a zero-move placement attains it.
+The controller replans on the actual first owners. Lease identity,
+generation length and finite token log probabilities are checked.
+The memory limits are modeled and hardware cache hits are recorded.
+
+A separate [colocated training probe](../environment/pilot/weight_probe.py)
+generates a real prefix before the first update and continues it on
+the new weights after a delayed grant is retired. The training checks
+cover both publication cycles. The latency comparisons use the
+separate paired dynamic and uniform replays. They do not establish a
+hardware optimum or isolate the effect of planning.
+
+### Optional physical cache experiment
+
+With the same two GPUs and `BENCH_MODEL` set, run this organizer
+diagnostic on a solved tree with a self-contained planner. It uses a
+fresh output directory. Additional solved trees can be passed as extra
+positional arguments.
+
+```bash
+"$BENCH_GPU_PYTHON" solution/check_eviction.py "$BENCH_SUBMISSION" --output "$WORK/radix"
+```
+
+This experiment calls the submitted planner on a two-agent window and
+submits the selected lanes directly to SGLang. It compares them with
+sending both agents to the initially idle replica. Each replica has a
+3,072-token KV pool. The first calls have 1,792-token inputs, so both
+prefixes cannot stay fully resident on a single replica. Both calls
+finish before the tools return. Continuations use the same owners in
+reverse order within each lane. The runner alternates policy order,
+clears the cache between policies, checks real token log probabilities
+and saves `cached` and `prefill` counts in `results.json`. These
+measurements do not affect the grade.
+
+## Single-wave compatibility
 
 The [contract](../environment/lease-contract.md) fixes the estimates
 available at one admission. The decision is the destination of each
@@ -118,11 +235,11 @@ The next turn checks the new ownership with no migration budget. The
 dynamic replay then exercises arrivals over HTTP. Its timings cannot
 override a failed correctness check.
 
-Check 1,200 fixed-owner and 240 migration instances on the solved tree.
+Check 1,200 fixed-owner, 240 migration and 180 cross-turn instances on the solved tree.
 
 ```bash
 "$BENCH_CPU_PYTHON" solution/check_optimum.py "$BENCH_SUBMISSION"
-# Run the 24 negative controls on disposable copies of the reference tree.
+# Run the 43 negative controls on disposable copies of the reference tree.
 "$BENCH_CPU_PYTHON" solution/check_controls.py "$BENCH_SUBMISSION"
 ```
 

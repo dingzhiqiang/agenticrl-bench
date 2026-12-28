@@ -327,7 +327,7 @@
 
 
  class BackendRegistry:
-@@ -170,79 +290,171 @@
+@@ -170,79 +290,192 @@
                  version=request.weight_version,
              )
 
@@ -377,6 +377,16 @@
 -    async def acquire(self, request: Acquire) -> LeaseResponse:
 -        async with self._lock:
 -            pool = self._pool(request.pool_id, request.run_id)
++        return await self._reserve(requests, migration_budget, None)
++
++    async def acquire_planned(self, requests, destinations):
++        return await self._reserve(
++            requests,
++            0,
++            dict(zip((r.request_id for r in requests), destinations, strict=True)),
++        )
++
++    async def _reserve(self, requests, migration_budget, planned):
 +        async with self._lock:
 +            pool = self._pool(requests[0].pool_id, requests[0].run_id)
              if pool.state in ("FAILED", "CLOSED"):
@@ -408,7 +418,18 @@
 +                    raise RoutingError("UNAVAILABLE", retry_key=f"backend:{bound}")
 +                fresh.append(r)
 +            if fresh:
-+                owners = place(pool, fresh, now, migration_budget)
++                if planned is not None and any(
++                    planned[r.request_id] not in pool.backends
++                    or not pool.backends[planned[r.request_id]].healthy
++                    or r.session_id in pool.bursts
++                    for r in fresh
++                ):
++                    raise RoutingError("UNAVAILABLE", retry_key=POOL_RETRY_KEY)
++                owners = (
++                    planned
++                    if planned is not None
++                    else place(pool, fresh, now, migration_budget)
++                )
 +                for r in fresh:
 +                    key = owners[r.request_id]
 +                    backend = pool.backends[key]
@@ -484,39 +505,7 @@
 -                backend_id=backend.spec.backend_id,
 -                backend_addr=backend.spec.backend_addr,
 -                weight_version=pool.version,
--            )
--            lease = Lease(request.model_copy(), response)
--            pool.requests[request.request_id] = lease
--            pool.leases[response.lease_id] = lease
--            backend.outstanding += 1
--            if request.session_id is not None:
--                pool.sessions[request.session_id] = response.backend_id
--                pool.session_outstanding[request.session_id] = (
--                    pool.session_outstanding.get(request.session_id, 0) + 1
--                )
--            return response.model_copy()
--
--    async def release(self, request: Release) -> None:
--        async with self._lock:
--            pool = self._pool(request.pool_id, request.run_id)
--            lease = pool.leases.pop(request.lease_id, None)
--            if lease is None:
--                # Release is idempotent even after its reply is lost. Unknown
--                # IDs are harmless within the validated pool/run: only an
--                # active lease can decrement a backend's outstanding count.
-                 return
--            del pool.requests[lease.request.request_id]
--            pool.backends[lease.response.backend_id].outstanding -= 1
--            session_id = lease.request.session_id
--            if session_id not in pool.closed_sessions:
--                pool.finished_requests[lease.request.request_id] = session_id
--                if session_id is not None:
--                    pool.session_finished_requests.setdefault(session_id, set()).add(
--                        lease.request.request_id
--                    )
--            if session_id is not None:
--                pool.session_outstanding[session_id] -= 1
--            self._remove_closed_binding(pool, session_id)
++                return
 +            # Record retirement even if the original acquire has not arrived.
 +            self._finish_request(pool, request)
 +
@@ -554,11 +543,43 @@
 +        if request.session_id is not None:
 +            pool.session_finished_requests.setdefault(request.session_id, set()).add(
 +                request.request_id
-+            )
+             )
+-            lease = Lease(request.model_copy(), response)
+-            pool.requests[request.request_id] = lease
+-            pool.leases[response.lease_id] = lease
+-            backend.outstanding += 1
+-            if request.session_id is not None:
+-                pool.sessions[request.session_id] = response.backend_id
+-                pool.session_outstanding[request.session_id] = (
+-                    pool.session_outstanding.get(request.session_id, 0) + 1
+-                )
+-            return response.model_copy()
+-
+-    async def release(self, request: Release) -> None:
+-        async with self._lock:
+-            pool = self._pool(request.pool_id, request.run_id)
+-            lease = pool.leases.pop(request.lease_id, None)
+-            if lease is None:
+-                # Release is idempotent even after its reply is lost. Unknown
+-                # IDs are harmless within the validated pool/run: only an
+-                # active lease can decrement a backend's outstanding count.
+-                return
+-            del pool.requests[lease.request.request_id]
+-            pool.backends[lease.response.backend_id].outstanding -= 1
+-            session_id = lease.request.session_id
+-            if session_id not in pool.closed_sessions:
+-                pool.finished_requests[lease.request.request_id] = session_id
+-                if session_id is not None:
+-                    pool.session_finished_requests.setdefault(session_id, set()).add(
+-                        lease.request.request_id
+-                    )
+-            if session_id is not None:
+-                pool.session_outstanding[session_id] -= 1
+-            self._remove_closed_binding(pool, session_id)
 
      @staticmethod
      def _remove_closed_binding(pool: Pool, session_id: str | None) -> None:
-@@ -257,6 +469,8 @@
+@@ -257,6 +490,8 @@
              pool = self._pool(request.pool_id, request.run_id)
              if pool.state == "CLOSED":
                  return
@@ -567,7 +588,7 @@
              pool.closed_sessions.add(request.session_id)
              # The session tombstone now rejects retries of finished requests.
              # Keep active leases so a lost acquire reply can still be retried
-@@ -307,6 +521,13 @@
+@@ -307,6 +542,13 @@
                  pool.sessions.clear()
                  pool.closed_sessions.clear()
                  pool.session_outstanding.clear()
@@ -581,7 +602,7 @@
              pool.state = request.state
              pool.version = request.weight_version
              pool.control_seq = request.control_seq
-@@ -334,6 +555,10 @@
+@@ -334,6 +576,10 @@
 
      async def health_targets(self) -> list[tuple[str, str, str, str, int]]:
          async with self._lock:
@@ -592,7 +613,7 @@
              return [
                  (
                      pool_id,
-@@ -367,3 +592,5 @@
+@@ -367,3 +613,5 @@
                  # its failure nor its success describes the current generation.
                  return
              pool.backends[backend_id].healthy = healthy
@@ -1037,6 +1058,206 @@
              with self._lock:
                  # Registration and pause/close are mutually exclusive. Once
                  # registered, the task owns terminal response + release, even
+--- /dev/null
++++ b/areal/v2/inference_service/router/horizon.py
+@@ -0,0 +1,197 @@
++"""Exact controller for a finite distribution of tool trajectories."""
++
++from collections import defaultdict
++from functools import lru_cache
++from itertools import permutations, product
++
++
++def plan(window):
++    agents = window["agents"]
++    ids = list(agents)
++    idx = {s: i for i, s in enumerate(ids)}
++    groups = defaultdict(list)
++    for s in ids:
++        groups[agents[s][0]].append(idx[s])
++    initial = [None] * len(ids)
++    for s, _, ok, versions in window["history"]:
++        if ok and versions:
++            i = idx[s]
++            initial[i] = min(versions + ([] if initial[i] is None else [initial[i]]))
++    paths = window["paths"]
++    seq = [
++        [
++            [
++                (j, *phase["arrivals"][s])
++                for j, phase in enumerate(phases)
++                if s in phase["arrivals"]
++            ]
++            for s in ids
++        ]
++        for _, phases in paths
++    ]
++    rates = window["rate"]
++    m = len(rates)
++    lag = window["lag"]
++    size = [agents[s][2] for s in ids]
++    memory = window["memory"]
++    end_step = len(paths[0][1])
++
++    def ready(p, t, progress):
++        return tuple(
++            i
++            for i, (n, offset) in enumerate(progress)
++            if n < len(seq[p][i]) and seq[p][i][n][0] + offset <= t
++        )
++
++    def choices(active, at, slots, budget):
++        for assignment in product(range(-1, m), repeat=len(active)):
++            new = list(at)
++            lanes = [[] for _ in rates]
++            moves = set()
++            starts = 0
++            for i, k in zip(active, assignment, strict=True):
++                if k < 0:
++                    continue
++                if at[i] is None:
++                    starts += 1
++                elif at[i] != k:
++                    moves.add(i)
++                new[i] = k
++                lanes[k].append(i)
++            if starts <= slots and len(moves) <= budget:
++                for order in product(*(permutations(jobs) for jobs in lanes)):
++                    yield order, tuple(new), moves, starts
++
++    @lru_cache(None)
++    def optimize(
++        rows, t, clock, version, budget, issued, at, cache, age, progress, done, taken
++    ):
++        phase = paths[rows[0]][1][t]
++        v = phase["v"]
++        end = clock + phase["width"]
++        if version != v:
++            cache = ((),) * m
++        slots = max(0, (v + lag + 1) * window["batch"] - issued - phase["pending"])
++        optimum = None
++        active = ready(rows[0], t, progress)
++        for action, owners, moves, starts in choices(active, at, slots, budget):
++            pages = []
++            charges = {}
++            for k, lane in enumerate(action):
++                resident = [i for i in cache[k] if i not in moves]
++                for i in lane:
++                    charges[i] = agents[ids[i]][3][k]
++                    if i in resident:
++                        charges[i] = 0
++                        resident.remove(i)
++                    if size[i] <= memory[k]:
++                        resident.append(i)
++                        while sum(size[j] for j in resident) > memory[k]:
++                            resident.pop(0)
++                pages.append(tuple(resident))
++            oldest = tuple(
++                v if stamp is None and i in charges else stamp
++                for i, stamp in enumerate(age)
++            )
++            children = defaultdict(list)
++            score = [0] * 5
++            for p in rows:
++                finished = list(done)
++                next_pos = list(progress)
++                seen = []
++                valid = True
++                for k, lane in enumerate(action):
++                    ticks = phase["busy"][k]
++                    for i in lane:
++                        pos = progress[i][0]
++                        nominal, work, final = seq[p][i][pos]
++                        ticks += (work + charges[i] + rates[k] - 1) // rates[k]
++                        if ticks > phase["width"]:
++                            valid = False
++                            break
++                        next_pos[i] = (pos + 1, t - nominal)
++                        seen.append((work, final))
++                        if final:
++                            finished[i] = clock + ticks
++                    if not valid:
++                        break
++                if not valid:
++                    break
++                consumed = set(taken)
++                delay = 0
++                if phase["consume"]:
++                    for name, team in groups.items():
++                        if name not in taken and all(
++                            finished[i] and oldest[i] >= v - lag for i in team
++                        ):
++                            consumed.add(name)
++                            delay += max(finished[i] for i in team)
++                if t + 1 == end_step:
++                    delay += (end + 1) * (len(groups) - len(consumed))
++                else:
++                    event = paths[p][1][t + 1]
++                    observation = (
++                        tuple(seen),
++                        event["width"],
++                        event["v"],
++                        tuple(event["busy"]),
++                        event["consume"],
++                        event["pending"],
++                        ready(p, t + 1, next_pos),
++                    )
++                    children[
++                        observation,
++                        tuple(next_pos),
++                        tuple(finished),
++                        frozenset(consumed),
++                    ].append(p)
++                value = (
++                    len(consumed) - len(taken),
++                    -delay,
++                    len(charges),
++                    -sum(charges.values()),
++                    -len(moves),
++                )
++                for j, x in enumerate(value):
++                    score[j] += paths[p][0] * x
++            else:
++                for (_, newpos, ends, used), subset in children.items():
++                    cont, _ = optimize(
++                        tuple(subset),
++                        t + 1,
++                        end,
++                        v,
++                        budget - len(moves),
++                        issued + starts,
++                        owners,
++                        tuple(pages),
++                        oldest,
++                        newpos,
++                        ends,
++                        used,
++                    )
++                    for j, x in enumerate(cont):
++                        score[j] += x
++                if optimum is None or score > optimum:
++                    optimum = score
++                    decision = action
++        return optimum, decision
++
++    try:
++        _, lanes = optimize(
++            tuple(range(len(paths))),
++            0,
++            0,
++            window["version"],
++            window["budget"],
++            window["issued"],
++            tuple(agents[s][1] for s in ids),
++            tuple(tuple(idx[s] for s in row) for row in window["cache"]),
++            tuple(initial),
++            ((0, 0),) * len(ids),
++            (0,) * len(ids),
++            frozenset(),
++        )
++        return [[ids[i] for i in lane] for lane in lanes]
++    finally:
++        optimize.cache_clear()
 --- a/areal/v2/inference_service/router/transport.py
 +++ b/areal/v2/inference_service/router/transport.py
 @@ -3,8 +3,19 @@

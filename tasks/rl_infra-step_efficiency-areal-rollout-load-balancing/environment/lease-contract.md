@@ -66,13 +66,12 @@ serve more traffic. A structured 409 `detail.code=STALE_RUN` is final
 for that operation. Before dispatch, propagate this rejection from
 acquisition or cancellation as `RoutingError("STALE_RUN")`. Do not change
 the replacement pool. An unconfirmed cancellation blocks admission.
-After dispatch a failed release still leaves execution uncertain.
+After dispatch a failed release still leaves execution uncertain. Fence the original pool if reachable, even after a stale release. Never update a successor run.
 
 Pause stops new admissions. Publication requires a drained pool. A grant
 that reaches a paused sender is `not_sent`. Resumed work uses current
 weights and preserves healthy owners. In a manually managed registry
-registration and manual health updates are authoritative. Once polling
-has started for a pool, each READY phase needs fresh reports from every
+registration and manual health updates are authoritative. Once health_targets() has started polling for a pool, each READY phase needs fresh reports from every
 replica before admitting new work, even before the poller wakes. Negative
 reports count, stale and unsequenced reports do not. Polling is suspended
 during training. Old control replies cannot delay a new epoch.
@@ -185,11 +184,7 @@ Among feasible assignments minimize, in lexicographic order,
 2. total additional prefill ms for this call,
 3. number of moves for this call.
 
-Compare ratios exactly. Any tied optimum is valid. For example, two
-equal unit-rate replicas start with loads 10 and 0. Two distinct warm
-sessions on the first each return for 6 ms. Moving either costs 4 ms.
-With two moves allowed the best peak is 16, achievable by moving either
-one. Moving both gives 20 and staying gives 22.
+Compare ratios exactly. Any tied optimum is valid.
 
 ### Worker batch
 
@@ -237,12 +232,133 @@ epoch raises RoutingError("NOT_DRAINED"). A wrong run raises STALE_RUN.
 Control operations must progress while a probe is pending. This check
 does not itself change pool state.
 
-### Scoring
+## Training windows
 
-The ten CPU scenarios cover ordinary admission, session and workflow
-lifetime, joint placement, migration, continuous arrivals, overlapping
-bursts, cache epochs, lost replies, outages and publication. Both GPU
-points require a successful matching public run and safe ordinary
-admission, session and dispatch checks. Each verifier workload requires
-optimal live placement, exact execution and two training updates.
-Unrun checks count as zero. Score is passes divided by 12.
+Implement synchronous `plan(window)` in
+`areal/v2/inference_service/router/horizon.py`. Input and output are JSON
+values. Return **only the current decision**, a list per replica in index
+order, each containing session IDs in execution order. Empty lanes and
+deferring any turn are legal. Do not mutate the input. The controller calls
+this function again with fresh observations. This interface describes a
+trusted planning snapshot, independent of concurrent legacy traffic.
+
+### Window format
+
+- `rate`, `memory` are lists of positive integers per replica. `cache`
+  lists resident session IDs per replica, least recently used first.
+  `version` is the version of this initial cache.
+- `agents` maps a session ID to `[group_id, owner, blocks, prefill]`.
+  Owner is a replica index or null for a new trajectory. Blocks is the
+  positive size of a prefix. Prefill is a list of cold work costs per
+  destination. All sessions of every group are listed.
+- `history` contains `[session_id, logical_turn_id, delivered, versions]`
+  for earlier outputs. Only outputs adopted by the agent count. Retransmitted
+  receipts for one adopted turn are identical. Versions are those of the
+  generating weights for each valid generated token. Owners already
+  include all earlier bindings. All agents still need at least one turn.
+- `budget` bounds owner changes across the whole window. `lag` limits
+  training staleness. `batch` is the global number of new trajectories
+  funded per version. `issued` counts already admitted trajectories since
+  version zero, including those before recovery.
+- `paths` is a list of `[positive_integer_weight, stages]`. Probability is
+  proportional to weight. Each path has the same number of stages. Initial observations are identical.
+  Equal observation histories must yield identical actions. Object key order, path
+  order and splitting a probability mass into identical paths have no meaning.
+
+A stage is an object with these fields.
+
+| Field | Meaning |
+| --- | --- |
+| `v` | Serving and consumption version, nondecreasing |
+| `width` | Time until the next boundary in integer ticks |
+| `busy` | Initial occupied ticks per replica in this stage only |
+| `pending` | External reservations against global admission at this stage only |
+| `consume` | Whether the trainer takes eligible groups at this boundary's end |
+| `arrivals` | Map from session ID to `[work, final]`, with positive work and a boolean terminal flag |
+
+A path describes potential outcomes. The first arrival of a session is
+released at its listed stage. Consecutive arrivals listed at stages i
+and j are separated by j−i stages of tool delay measured from **actual**
+service of the earlier turn. For example, if i=0 and j=2 and the first
+turn runs at stage 1, the second becomes ready at stage 3. A ready turn
+waits until served. A session runs at most once per stage. Each path
+lists a terminal turn last for each session. No credit for future work.
+Terminal completion does not remove its prefix.
+
+Before choosing lanes the controller observes v, width, busy, consume,
+pending and the set of ready session IDs. It learns the actual work
+and terminal flag **only for turns it ran**, after the whole stage.
+Unexecuted outcomes and future events remain hidden. A decision must
+fit on every path consistent with what has been observed. In particular,
+the same current lanes must work for every supplied path. Previous
+results remain observable. Every executed turn produces tokens at v.
+
+### Resources and training
+
+Each replica serves its lane serially after its busy ticks. A turn takes
+`ceil((work + charged_prefill) / rate)` ticks. Lanes run in parallel and
+must finish within the stage. A version change clears prefixes and keeps
+owners. At dispatch remove all moving prefixes from their sources before
+running any lane. A switch from a bound owner costs one move even after
+eviction. A first binding costs no move. Owners persist. A resident hit
+costs zero prefill. Otherwise charge that destination's cost. Each turn
+refreshes its prefix as most recently used. On insertion evict oldest
+prefixes until it fits. A prefix larger than memory bypasses the cache
+without evicting anything.
+
+Each first binding increments issued once, permanently in this window.
+The number of first bindings this stage cannot exceed the nonnegative
+remaining credit out of `(v + lag + 1) * batch` after issued and pending.
+Existing sessions can run with zero credit. No replica-local scaling.
+
+At each consume boundary take all complete unconsumed groups whose oldest
+adopted token version is at least `v - lag`. A group completes only when
+every member's terminal turn finishes. Age is tested at consumption even
+for previously finished groups. A group counted once stays counted.
+All queued turns remain eligible for service regardless of group age.
+
+Compare policies in the following order, taking expectations over paths
+**before** comparing objectives.
+
+1. Maximize the number of groups consumed.
+2. Minimize summed group completion ticks from window start. Use the
+   finish of the last member for each consumed group. Charge total path
+   width plus one for every group never consumed.
+3. Maximize the number of turns executed.
+4. Minimize total charged prefill work.
+5. Minimize moves.
+
+Any first decision admitting an optimal continuation is valid. No
+rounding tolerance. There are 1–3 replicas, 1–3 stages and 1–4 paths.
+Counting all arrivals so far at each stage, the sum of distinct session
+counts across stages is at most nine per path. At most five sessions.
+All costs and counters are nonnegative integers. Session and group IDs are strings. Inputs are valid.
+Each CPU check has a 15 second execution limit.
+
+### Applying the decision
+
+The controller calls
+`await registry.acquire_planned(requests, destinations)` for the selected
+turns only. The two nonempty parallel lists contain fresh estimated
+Acquires with distinct explicit sessions and request IDs, and healthy
+backend ID strings in the same pool. At this boundary all selected owners
+are idle. Placement and resource constraints have already been checked.
+Honor these destinations atomically using ordinary leases. Return grants
+in request order. Ordinary acquisition must recover each active grant,
+release and cancel must reconcile it and the resulting owner must be visible
+to the next turn. Use the same version, pause and failure rules as other
+waves. Cancellation may arrive before this call. A retired request ID
+rejects the whole batch with REQUEST_FINISHED. Planning alone must not reserve a lease.
+
+## Scoring
+
+Ten CPU scenarios and two two-GPU workloads have equal weight. Six CPU
+scenarios measure scheduling separately, including single-wave placement,
+prefix memory, repeated arrivals, uncertain futures, group completion and
+version boundaries. The remaining scenarios cover admission, session
+lifetime, metadata recovery and offload. A matching successful public run
+and ordinary admission, lease and transport safety checks are required for
+GPU verification. Dev and held-out independently check real SGLang turns,
+planned batches, dynamic traffic and two Megatron DP2 updates with AWEX.
+Timing and utilization are diagnostics. Unrun workloads score zero.
+Only 12/12 earns full reward.

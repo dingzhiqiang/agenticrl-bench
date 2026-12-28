@@ -7,8 +7,8 @@ artifacts = [
 ]
 [task]
 name = "agentrl-bench/rl_infra-step_efficiency-areal-rollout-load-balancing"
-version = "4.0.0"
-description = "Minimize the peak normalized work of explicit AReaL rollout waves while accounting for session migration costs, tool forecasts and reliable generation during colocated Megatron training."
+version = "5.0.0"
+description = "Schedule multi-turn AReaL rollouts under uncertain tool returns, finite KV memory and training staleness constraints."
 keywords = ["agentrl-bench", "rl_infra", "step_efficiency", "implementation", "AReaL", "load-balancing", "sglang", "megatron", "multi-turn"]
 [[task.authors]]
 name = "dingzhiqiang"

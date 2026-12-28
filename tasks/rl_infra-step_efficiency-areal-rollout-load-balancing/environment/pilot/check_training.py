@@ -119,7 +119,23 @@ def grade(root, require_probe=True):
             {p.name.split("-")[1] for p in root.glob(f"awex-*-v{version}")}
             for version in (1, 2)
         ]
+        prefix_ok = (
+            len(sends) == 2
+            and sends[0]["version"] == 0
+            and sends[0]["lease"] in old
+            and len(old) == 2
+            and bool(result.get("prefix_tokens"))
+            and result.get("prefix_versions") == [0] * len(result["prefix_tokens"])
+            and len(releases) == 3
+            and releases[0] == (sends[0]["lease"], "completed")
+            and sends[0]["backend"] == sends[1]["backend"]
+        )
+        if prefix_ok:
+            old.remove(sends[0]["lease"])
+            releases = releases[1:]
+            sends = sends[1:]
         checks.update(
+            prefix_and_continuation_same_owner=prefix_ok,
             old_reply_after_sender_pause=(root / "probe-held").exists()
             and (root / "sender-paused").exists(),
             old_lease_released_without_generation=len(old) == len(fresh) == 1

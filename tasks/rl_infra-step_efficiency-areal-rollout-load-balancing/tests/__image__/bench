@@ -82,12 +82,20 @@ def main():
             for index in (0, 1)
         )
     )
+    groups = []
     migrations = []
     if verified:
         for i in (0, 1):
             item = json.loads((output / f"replay/busy-{i}.json").read_text())[
                 "migration"
             ]
+            planned = json.loads((output / f"replay/busy-{i}.json").read_text())[
+                "planned_group"
+            ]
+            groups.append(planned)
+            verified &= planned["groups"] == 1 and len(planned["events"]) == (
+                4 if args.workload == "dev" else 6
+            )
             migrations.append(
                 {k: item[k] for k in ("optimum", "sticky_peak", "owners")}
             )
@@ -95,6 +103,7 @@ def main():
                 len(item["events"]) == 6 and item["optimum"][0] < item["sticky_peak"]
             )
     receipt = {
+        "planned_groups": groups,
         "migration_probes": migrations,
         "wave_verified": verified,
         "workload": args.workload,

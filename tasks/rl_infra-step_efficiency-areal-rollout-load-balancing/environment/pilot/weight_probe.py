@@ -27,8 +27,14 @@ class WeightProbeWorkflow(RolloutWorkflow):
         from areal.api.cli_args import GenerationHyperparameters
 
         async with backend_session(engine, data["session"], close=False):
+            prefix = await engine.agenerate(
+                ModelRequest(
+                    input_ids=data["prompt"],
+                    gconfig=GenerationHyperparameters(n_samples=1, max_new_tokens=4),
+                )
+            )
             req = ModelRequest(
-                input_ids=data["prompt"],
+                input_ids=list(data["prompt"]) + list(prefix.output_tokens),
                 gconfig=GenerationHyperparameters(n_samples=1, max_new_tokens=4),
             )
             response = await engine.agenerate(req)
@@ -37,6 +43,8 @@ class WeightProbeWorkflow(RolloutWorkflow):
         temporary.write_text(
             json.dumps(
                 {
+                    "prefix_tokens": prefix.output_tokens,
+                    "prefix_versions": prefix.output_versions,
                     "tokens": response.output_tokens,
                     "versions": response.output_versions,
                 }
@@ -90,6 +98,7 @@ class ProbeRelay:
         self.output = output
         self.session = os.environ["BENCH_PROBE_SESSION"]
         self.listeners = {}
+        self.first_lease = None
         self.lock = asyncio.Lock()
 
     async def close(self):
@@ -124,7 +133,9 @@ class ProbeRelay:
         if req.get("session_id") != self.session:
             return response
         origin = await self.origin(response)
-        if response["weight_version"] == 0:
+        if self.first_lease is None:
+            self.first_lease = response["lease_id"]
+        if response["weight_version"] == 0 and response["lease_id"] != self.first_lease:
             (self.output / "probe-held").touch()
             await asyncio.to_thread(wait_for_file, self.output / "sender-paused")
         return dict(response, backend_addr=origin)

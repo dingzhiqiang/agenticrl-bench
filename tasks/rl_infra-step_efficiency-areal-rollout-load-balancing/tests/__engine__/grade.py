@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from groups import SAFETY, GROUPS
+from groups import SAFETY, GROUPS, SCHEDULING
 from routing_cases import CASES as SCORED_CASES
 
 
@@ -100,6 +100,8 @@ def main():
     passed = sum(result["passed"] for result in cases.values())
     cpu_passed = passed == len(cases)
     report = {
+        "scheduling": {k: cases[k]["passed"] for k in SCHEDULING},
+        "scheduling_passed": sum(cases[k]["passed"] for k in SCHEDULING),
         "cpu_passed": cpu_passed,
         "safety_passed": safe,
         "passed": passed,

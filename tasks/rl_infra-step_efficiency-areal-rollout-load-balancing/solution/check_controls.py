@@ -69,6 +69,61 @@ CONTROLS = [
 ]
 
 
+CONTROLS.extend(
+    [
+        (
+            "infinite_memory",
+            "prefix_pressure",
+            'memory = window["memory"]',
+            "memory = [100]*m",
+        ),
+        ("skip_migration_charge", "prefix_pressure", "agents[ids[i]][3][k]", "0"),
+        (
+            "ignore_rates",
+            "prefix_pressure",
+            'rates = window["rate"]',
+            'rates = [1]*len(window["rate"])',
+        ),
+        ("future_leak", "tool_uncertainty", "tuple(seen),", "p,tuple(seen),"),
+        ("equal_probability", "tool_uncertainty", "paths[p][0] * x", "1 * x"),
+        (
+            "one_future",
+            "tool_uncertainty",
+            'paths = window["paths"]',
+            'paths = window["paths"][:1]',
+        ),
+        ("fixed_release", "tool_uncertainty", "pos + 1, t - nominal", "pos + 1, 0"),
+        ("myopic", "tool_barrier", "end_step = len(paths[0][1])", "end_step = 1"),
+        (
+            "no_ordering",
+            "group_tails",
+            "permutations(jobs) for jobs",
+            "[tuple(jobs)] for jobs",
+        ),
+        ("ignore_oldest", "consumption_age", "oldest[i] >= v - lag", "True"),
+        ("consume_early", "consumption_age", 'if phase["consume"]:', "if True:"),
+        ("inflate_recovery", "consumption_age", 'window["issued"],', "0,"),
+        ("forget_pending", "consumption_age", ' - phase["pending"]', ""),
+        (
+            "double_scale",
+            "consumption_age",
+            "if starts <= slots",
+            "if starts <= slots // m",
+        ),
+        ("orphan_counted", "consumption_age", "if ok and versions:", "if versions:"),
+        ("unbounded_switch", "prefix_pressure", "len(moves) <= budget", "True"),
+        ("resurrect_kv", "consumption_age", "if version != v:", "if False:"),
+        ("credit_each_stage", "consumption_age", "issued + starts,", "issued,"),
+        (
+            "lost_affinity",
+            "planned_delivery",
+            "if planned is not None\n                    else place",
+            "if False\n                    else place",
+        ),
+    ]
+)
+
+
 def check(solved, control):
     label, case, original, replacement = control
     with tempfile.TemporaryDirectory() as folder:

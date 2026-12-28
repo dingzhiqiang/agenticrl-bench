@@ -73,7 +73,36 @@ async def main(submission):
         await s.wave(*jobs, limit=i // 3 % 5)
         await s.flush()
         total += 1
-    print(f"Verified {total} instances including empty residual assignments")
+    print(
+        f"Verified {total} single-wave placements including empty residual assignments"
+    )
+    from window_cases import check, forked, hidden_returns, trials
+    from window_oracle import outcomes
+
+    tested = 0
+    leaks = 0
+    for windows in (
+        trials(9100, 30, "group"),
+        trials(8102, 30, "age"),
+        trials(6002, 30, "branch"),
+        hidden_returns(113, 42),
+        forked(971),
+        forked(507),
+        forked(211),
+        forked(287),
+    ):
+        for w in windows:
+            result = check(w)
+            if (
+                len(w["paths"]) > 1
+                and max(outcomes(w, clairvoyant=True).values()) > result
+            ):
+                leaks += 1
+            tested += 1
+    assert leaks
+    print(
+        f"Verified {tested} cross-turn decisions. A clairvoyant continuation changes the optimum in {leaks}."
+    )
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ from placement import PLACEMENT_CASES
 from migration import budgeted_moves, returning_agents, overlapping_moves, cache_epoch
 from batch_faults import BATCH_CASES
 from continuous import CONTINUOUS
+from window_cases import WINDOW_CASES
 from replay import (
     acquire_new,
     all_release_attempts_fail,
@@ -413,6 +414,7 @@ CASES = (
     overlapping_moves,
     cache_epoch,
     *BATCH_CASES,
+    *WINDOW_CASES,
 )
 
 
