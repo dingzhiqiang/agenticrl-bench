@@ -142,6 +142,9 @@ def main():
         "    @staticmethod\n"
         f"{classifier}"
     )
+    subprocess.run(
+        ["git", "apply", str(HERE / "solution/wave-api.patch")], cwd=root, check=True
+    )
     if args.reference:
         subprocess.run(
             ["git", "apply", str(HERE / "solution/routing.patch")], cwd=root, check=True

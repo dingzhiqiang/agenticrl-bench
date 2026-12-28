@@ -21,21 +21,21 @@ their own virtual environment. The participant receives the round-robin starter
 in `/app/submission`, a read-only GPU runner and a round-robin comparison
 runtime. The oracle applies the reference patch and runs the public recipe.
 Harbor transfers the submitted source and public receipt to the verifier.
-The verifier evaluates all CPU cases. The five [safety groups](../tests/__engine__/groups.py)
-preserve the individual incident checks. Eight placement cases and three
-[closed-loop cases](../tests/__engine__/continuous.py) measure scheduling.
-Passing all safety groups and completing the public run on the same
-source enables independent public and held-out GPU verification. Each GPU workload requires the exact
-peak in two live probes with opposite busy replicas, correct token and
-lease accounting in the three-turn replay, and the Megatron/AWEX checks.
-The public run only establishes eligibility. Both workloads run again
-in the verifier. Measured latency and utilization are diagnostics.
+The verifier runs 31 checks in fresh processes and groups them into
+[ten CPU scenarios](../tests/__engine__/groups.py). Seven individual checks
+cover the safety prerequisites for running submitted code on GPUs. The
+public run must also pass with a matching submitted source digest. It
+earns no points on its own. The verifier runs dev and held-out from
+scratch and checks distinct run IDs. Each requires real SGLang generation,
+the optimal live placements in both orientations, three-turn traffic,
+two Megatron updates and AWEX publication. Timing and utilization are
+diagnostics.
 
-RewardKit writes `reward` (all checks pass) and `score` (fraction passed across
-16 CPU checks and two verifier GPU workloads) to `/logs/verifier/reward.json`.
-See `cases.json` for the CPU breakdown and GPU status. Unrun GPU checks count as zero.
-A verifier runtime failure before standalone SGLang warm-up completes is
-recorded as an invalid trial. Each completed replay reports performance in `paired-replay.json`.
+RewardKit writes the fraction of the 12 scenarios passed as `score` and
+the all-pass indicator as `reward` to `/logs/verifier/reward.json`.
+`cases.json` contains the individual checks. Unrun GPU checks score zero.
+If a verifier environment fails before its SGLang servers are ready, the
+trial is invalid. Each completed replay produces `paired-replay.json`.
 
 ## Run on an existing machine
 
@@ -62,7 +62,7 @@ bash tests/test.sh
 ```
 
 For a CPU-only comparison, run the following command before and after
-applying the patch. The starter should pass 0/16 and the reference 16/16.
+applying the patch. The starter should pass 0/10 and the reference 10/10.
 A failed peak comparison reports the observed and optimal ratios at
 the simulated decision time. CPU-only grading does not issue a Harbor reward.
 
@@ -70,46 +70,60 @@ the simulated decision time. CPU-only grading does not issue a Harbor reward.
 "$BENCH_CPU_PYTHON" tests/__engine__/grade.py --cpu-only "$BENCH_SUBMISSION"
 ```
 
-## Why the answer is checkable
+## Exact optimum and scope
 
-The [contract](../environment/lease-contract.md) fixes the data visible at
-one admission. Charge active work, forecasts and fixed-owner requests
-first. Merge each free session's siblings into one job. Every feasible
-solution assigns these jobs to healthy replicas. With at most ten jobs
-and four replicas there are at most 4^10 = 1,048,576 assignments.
-The objective is a rational number even when capacity ratios are close.
+The [contract](../environment/lease-contract.md) fixes the estimates
+available at one admission. The decision is the destination of each
+group of fresh siblings and each independent sessionless turn. An
+existing active session and a returning session without a cost map each
+have a single legal destination. An unavailable owner blocks the call.
+Retries keep their existing grants. Load already includes remaining work,
+outstanding prefill and unconsumed tool forecasts. These terms are fixed
+before assigning new turns.
 
-The [reference](routing.patch) visits assignments in decreasing job size.
-It scales the ratios to a common integer denominator. Work only increases,
-so a partial peak already at or above the best complete peak cannot improve
-it. Two replicas with equal work and capacity have interchangeable
-continuations because all pinned work has already been charged. These are
-the only branches skipped. The first complete solution supplies an upper
-bound, and every improvement survives both pruning rules.
+Each legal assignment determines a tuple of peak load per unit of
+capacity, extra prefill and number of moved sessions. All terms are
+nonnegative. There are at most ten groups and four healthy replicas,
+hence at most 4^10 = 1,048,576 leaves. Staying on all existing owners
+always satisfies the nonnegative move budget after admission checks,
+and new sessions can start on any healthy replica.
 
-The [grader](../tests/__engine__/placement.py) independently computes the
-minimum using subsets. Let D(k,S) be the least peak after distributing
-the jobs in S across the first k healthy replicas. For a single replica,
-charge all of S to that replica on top of its fixed load. For each next
-replica, try every subset T of S, including the empty set. Take the larger
-of its loaded work divided by its capacity and D(k−1,S−T), then minimize
-over T. Every allocation has exactly one such last subset. This proves
-the recurrence by induction. The grader checks feasibility and compares
-the submitted peak with that value. It carries forward the actual owners,
-so ties remain valid on subsequent turns.
+The [reference](routing.patch) visits legal destinations one group at a
+time, scaling each normalized load by the least common multiple of the
+capacities. This preserves exact rational order. Every feasible placement
+has a path in this tree. A partial path over budget has no legal extension.
+Adding groups can only increase or preserve each component of its tuple,
+so a path whose current tuple is lexicographically at least the best
+complete tuple cannot improve it. Pruning just those paths preserves a
+global minimum. Equal peak alone is insufficient to prune a branch that
+could improve prefill or move count. The returned assignment therefore
+attains the minimum under the published model. No claim about unknown
+future arrivals, cache eviction or hardware wall time follows from this
+bound.
 
-The [GPU probe](../environment/pilot/live_replay.py) uses a third calculation.
-On two equally fast empty replicas, the first replica's possible loads are
-the subset sums of the input. The second gets the complement. Enumerate
-those sums and minimize the larger load, then verify every generation on
-its assigned endpoint. The guarantee applies to estimated work per wave.
-A better outcome on future traffic or a faster kernel is possible.
+The verifier uses [subset dynamic programming](../tests/__engine__/placement.py)
+for free jobs with fixed owners. For each replica it tries every subset of
+the remaining jobs and minimizes the maximum of that replica's load ratio
+and the best ratio on the complement. Every allocation occurs in one of
+those partitions. For [migration](../tests/__engine__/migration.py) an
+independent event ledger enumerates the Cartesian product of allowed
+destinations and compares all three costs using exact fractions. Later
+events follow the submitted owners, including ties.
 
-Run this extra author check on a solved tree to compare the reference and
-the grader with direct enumeration on 1,200 small inputs.
+The [GPU verifier](../tests/__image__/pilot/live_replay.py) computes the
+best two-way partition from subset sums. A second probe seeds two sessions
+on the same endpoint and compares all three legal choices with at most one
+move. Each choice executes against real SGLang endpoints when selected.
+The next turn checks the new ownership with no migration budget. The
+dynamic replay then exercises arrivals over HTTP. Its timings cannot
+override a failed correctness check.
+
+Check 1,200 fixed-owner and 240 migration instances on the solved tree.
 
 ```bash
 "$BENCH_CPU_PYTHON" solution/check_optimum.py "$BENCH_SUBMISSION"
+# Run the 24 negative controls on disposable copies of the reference tree.
+"$BENCH_CPU_PYTHON" solution/check_controls.py "$BENCH_SUBMISSION"
 ```
 
 ## Updating the task

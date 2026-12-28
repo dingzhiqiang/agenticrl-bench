@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from groups import SAFETY
+from groups import SAFETY, GROUPS
 from routing_cases import CASES as SCORED_CASES
 
 
@@ -86,17 +86,17 @@ def main():
         else {"passed": False, "detail": "Missing submitted areal/ tree"}
         for case in SCORED_CASES
     }
-    grouped = {key for members in SAFETY.values() for key in members}
+    grouped = {key for members in GROUPS.values() for key in members}
     cases = {}
-    for name, members in SAFETY.items():
+    for name, members in GROUPS.items():
         details = {k: checks[k] for k in members}
         cases[name] = {
             "passed": all(r["passed"] for r in details.values()),
             "checks": details,
         }
     cases.update({k: v for k, v in checks.items() if k not in grouped})
-    assert len(cases) == 16
-    safe = all(cases[k]["passed"] for k in SAFETY)
+    assert len(cases) == 10 and grouped == checks.keys()
+    safe = all(checks[k]["passed"] for k in SAFETY)
     passed = sum(result["passed"] for result in cases.values())
     cpu_passed = passed == len(cases)
     report = {

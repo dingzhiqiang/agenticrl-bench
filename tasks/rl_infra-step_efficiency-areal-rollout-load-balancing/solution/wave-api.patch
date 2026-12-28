@@ -1,0 +1,40 @@
+--- a/areal/v2/inference_service/router/backend.py
++++ b/areal/v2/inference_service/router/backend.py
+@@ -65,6 +65,7 @@
+
+
+ class Acquire(PoolIdentity):
++    prefill_ms: dict[str, int] | None = None
+     work_ms: int | None = Field(default=None, ge=1, le=1_000_000, strict=True)
+     request_id: str = Field(min_length=1)
+     session_id: str | None = Field(default=None, min_length=1)
+@@ -169,7 +170,15 @@
+                 version=request.weight_version,
+             )
+
+-    async def acquire_wave(self, requests: list[Acquire]) -> list[LeaseResponse]:
++    async def verify_idle(
++        self, pool_id: str, run_id: str, control_seq: int, probe
++    ) -> None:
++        """Check whether this training pause is safe for KV offload."""
++        raise NotImplementedError
++
++    async def acquire_wave(
++        self, requests: list[Acquire], migration_budget: int = 0
++    ) -> list[LeaseResponse]:
+         """Place a simultaneous group of estimated turns. See lease-contract.md."""
+         raise NotImplementedError
+
+--- a/areal/v2/inference_service/router/client.py
++++ b/areal/v2/inference_service/router/client.py
+@@ -218,6 +218,10 @@
+                 except (requests.RequestException, ValueError):
+                     await asyncio.sleep(0.1)
+         raise RoutingError("POOL_FAILURE_UNCONFIRMED")
++
++    async def execute_wave(self, session, requests, migration_budget, generate):
++        """Run a fresh worker batch according to lease-contract.md."""
++        raise NotImplementedError
+
+     async def execute(
+         self,

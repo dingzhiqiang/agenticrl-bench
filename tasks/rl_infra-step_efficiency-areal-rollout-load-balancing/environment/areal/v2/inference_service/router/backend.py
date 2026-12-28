@@ -65,6 +65,7 @@ class RegisterBackends(PoolIdentity):
 
 
 class Acquire(PoolIdentity):
+    prefill_ms: dict[str, int] | None = None
     work_ms: int | None = Field(default=None, ge=1, le=1_000_000, strict=True)
     request_id: str = Field(min_length=1)
     session_id: str | None = Field(default=None, min_length=1)
@@ -169,7 +170,15 @@ class BackendRegistry:
                 version=request.weight_version,
             )
 
-    async def acquire_wave(self, requests: list[Acquire]) -> list[LeaseResponse]:
+    async def verify_idle(
+        self, pool_id: str, run_id: str, control_seq: int, probe
+    ) -> None:
+        """Check whether this training pause is safe for KV offload."""
+        raise NotImplementedError
+
+    async def acquire_wave(
+        self, requests: list[Acquire], migration_budget: int = 0
+    ) -> list[LeaseResponse]:
         """Place a simultaneous group of estimated turns. See lease-contract.md."""
         raise NotImplementedError
 

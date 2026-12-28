@@ -1,78 +1,77 @@
-# AReaL rollout load balancing · v3.0.0
+# AReaL rollout load balancing v4.0.0
 
-[Task](../instruction.md) · [Contract](../environment/lease-contract.md) · [Optimality argument and reproduction](README.md#why-the-answer-is-checkable) · [Golden](routing.patch) · [Earlier evaluation](https://github.com/dingzhiqiang/agenticrl-bench/blob/89bd0e39a4a86fed6f3f0bfc86b8a153680c50c3/tasks/rl_infra-step_efficiency-areal-rollout-load-balancing/solution/CALIBRATION.md)
+[Task](../instruction.md) · [Contract](../environment/lease-contract.md) · [Proof and reproduction](README.md#exact-optimum-and-scope) · [Golden](routing.patch) · [Previous calibration](https://github.com/dingzhiqiang/agenticrl-bench/blob/146584342d3bb073575ef1e6b2654c68e1de0871/tasks/rl_infra-step_efficiency-areal-rollout-load-balancing/solution/CALIBRATION.md)
 
 ## Results
 
-| Submission | Safety /5 | Placement /8 | Continuous /3 | CPU /16 | Public run | GPU /2 | Total | Score | Reward |
-| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
-| Starter | 0 | 0 | 0 | 0 | Unrun | Unrun | 0/18 | 0.0000 | 0 |
-| Golden | 5 | 8 | 3 | 16 | Pass | 2 | **18/18** | 1.0000 | 1 |
-| Astra A | 5 | 8 | 3 | 16 | Pass | 1 | **17/18** | 0.9444 | 0 |
-| Astra B | 4 | 8 | 3 | 15 | Pass | Unrun | **15/18** | 0.8333 | 0 |
-| Astra C | 5 | 8 | 3 | 16 | Pass | 2 | **18/18** | 1.0000 | 1 |
+| Submission | CPU /10 | Public | Dev | Held-out | Total | Score | Reward |
+| --- | ---: | --- | --- | --- | ---: | ---: | ---: |
+| Starter | 0 | Unrun | Unrun | Unrun | 0/12 | 0.0000 | 0 |
+| Golden 1 | 10 | Passed | Passed | Passed | 12/12 | 1.0000 | 1 |
+| Golden 2 | 10 | Passed | Passed | Passed | 12/12 | 1.0000 | 1 |
+| Golden 3 | 10 | Passed | Passed | Passed | 12/12 | 1.0000 | 1 |
+| Astra A | 10 | Passed | Passed | Passed | 12/12 | 1.0000 | 1 |
+| Astra B | 9 | Passed | Unrun | Unrun | 9/12 | 0.7500 | 0 |
+| Astra C | 7 | Passed | Unrun | Unrun | 7/12 | 0.5833 | 0 |
 
-Each of the 18 checks is worth one point. RewardKit reports the fraction passed as `score` and gives `reward=1` only for 18/18. The five safety groups and a successful public run with matching Python file hashes are prerequisites for both GPU points. The verifier runs fresh public and held-out workloads. Unrun checks earn zero.
+Three independent GPT-6.3 Astra max sessions started from identical public files in fresh directories. They could self-test on CPU. The organizer ran the public two-GPU command after handoff, checked Python source hashes and ran the verifier. No grading feedback went to the sessions. The first CPU verdict and the CPU portion of full grading agreed on all 31 checks per submission. Golden 1–3 repeat the same reference on fresh runs.
 
-Golden and Astra C passed every check. Astra A passed all CPU checks and both live placement probes. During held-out training the AWEX metadata server failed to bind a port already in use (errno 98). Its first run scored 17/18. An isolated repeat of the same held-out workload on the unchanged submission passed all checks, including all 14 training checks. The table retains the first score.
+The mean Astra score was **77.78%** over three attempts on one task. Each complete scenario earns one point. RewardKit reports the fraction passed as `score`. Only 12/12 earns `reward=1`. Seven [ordinary safety checks](../tests/__engine__/groups.py) and a successful public run on the submitted sources enable fresh GPU verification. An unrun workload contributes zero. Public runs are prerequisites and earn no points.
 
-Astra B completed the public run but missed the dispatch safety group. A stale cancellation before dispatch surfaced as `METADATA_UNCERTAIN` instead of `STALE_RUN`. The two verifier GPU workloads therefore did not run for B. Initial and full-verifier CPU verdicts agreed on all four submissions.
+A passed all 12 scenarios. B retried a lost release acknowledgement on the same connection while the first connection kept returning 502. The pool failed despite a working independent connection. C treated a stale-run reply to a release as a local failure but left the reachable original pool open to other callers. Both missed the metadata safety check. Their public two-GPU runs do not count toward either verifier point.
 
-Three independent GPT-6.3 Astra max sessions started from identical participant files and CPU tools. They received no hidden tests, other submissions or grading feedback. The organizer executed the public GPU command on the frozen submissions. The published text clarifies the pre-dispatch cancellation code in the contract and removes a leftover reference to a speed target. No scored test or submitted source changed. This round measures solvability. All three submissions solved all 11 scheduling checks.
+C also interpreted a manual health report carrying a sequence number as starting continuous polling. After resume, it waited for a full sweep even though the registry had never requested polling targets. This affected two scenarios. In a separate diagnostic, omitting the optional sequence number from manual reports cleared all three affected subchecks. Those two misses share one cause. The exact placement and prefill trade-off scenarios passed on all three submissions.
 
-## What the checks exercise
+The intended 50–60% mean was missed. The submissions all solved the placement objective, including the independent enumeration audit. Most separation came from handling failures in the control plane. These three runs give limited evidence about scheduling difficulty.
 
-| ID | Scenario | Required observation |
-| --- | --- | --- |
-| 1 | Concurrent admission | Honor normalized lease counts and retry identity under contention. |
-| 2 | Session lifetime | Retain an active lease through close, then release and clean up the owner. |
-| 3 | Dispatch safety | Recover lost metadata or cancel the unsent turn, classify rejections and never replay generation. |
-| 4 | Publication and recovery | Isolate outages, coalesce probes, drain and resume only on current health and weights. |
-| 5 | Agent boundaries | Isolate a failed trajectory, reclaim remote state and surface ordinary and streaming SDK errors. |
-| 6 | Joint partition | Find a globally optimal partition for a single wave, including non-greedy inputs. |
-| 7 | Heterogeneous rates | Compare exact ratios, including four replicas, ten turns and near-equal rates. |
-| 8 | Session constraints | Keep simultaneous siblings together and charge returning owners first. |
-| 9 | Elapsed work | Count remaining service, cap the horizon and preserve the start time across retries. |
-| 10 | Return window | Charge only overlapping forecast time and consume it upon re-entry. |
-| 11 | Sibling release | Only the final completed turn can announce a return. Duplicates cannot refresh it. |
-| 12 | Publication history | Preserve forecasts at the same version and discard them on close or version change. |
-| 13 | Atomic recovery | Conflicts, finished IDs, unavailable owners and closed sessions cannot partially commit a wave. |
-| 14 | Continuous arrivals | Handle overlapping live turns, delayed reports, partial releases and retries over 42 waves. |
-| 15 | Synchronized returns | Admit new work around six synchronized tool batches and early returns. |
-| 16 | Concurrent publication | Accept any legal ordering of concurrent waves sharing a request across six publication cycles. |
-| 17–18 | Public and held-out GPU | Verify an exact live wave, real generations, a three-turn replay and two training steps on each workload. |
+## What each point covers
 
-The [safety groups](../tests/__engine__/groups.py) retain 13 incident checks. [Placement](../tests/__engine__/placement.py) and [continuous traffic](../tests/__engine__/continuous.py) use a simulated clock. All checks follow the chosen owners after a tie.
+| Scenario | Observation | Golden | A | B | C |
+| --- | --- | --- | --- | --- | --- |
+| `admission` | Atomic admission by normalized load under contention and idempotent retries. | Pass | Pass | Pass | Pass |
+| `session_lifetime` | Session close with active work, workflow isolation, cleanup and both OpenAI response modes. | Pass | Pass | Pass | Pass |
+| `joint_placement` | Joint partition with grouped turns, unequal rates and close rational loads. | Pass | Pass | Pass | Pass |
+| `prefill_tradeoff` | Compare peak, cold prefill and move count in order under a per-wave budget. | Pass | Pass | Pass | Pass |
+| `tool_returns` | Service decay, forecast overlap, synchronized tool calls and new arrivals during live migrations. | Pass | Pass | Pass | Pass |
+| `overlapping_moves` | Recover a burst after mixed cancellation, failure, abort and concurrent admission. | Pass | Pass | Pass | Fail |
+| `cache_publication` | Distinguish pause from new weights, cold aborts from hits, and reject an invalid batch atomically. | Pass | Pass | Pass | Fail |
+| `lost_metadata` | Reconcile lost or short batch replies, stale runs, unsent turns and a fast pause/resume. | Pass | Pass | Fail | Fail |
+| `dispatch_safety` | No duplicate generation. Preserve active siblings, isolate outages and contain uncertain execution. | Pass | Pass | Pass | Pass |
+| `drain_and_resume` | Reject stale health sweeps and busy or malformed backend counts across two observations. | Pass | Pass | Pass | Pass |
+| `dev` | Fresh two-GPU public workload with both busy orientations and colocated training. | Pass | Pass | Unrun | Unrun |
+| `held-out` | Independent two-GPU workload with changed return costs, traffic and job sizes. | Pass | Pass | Unrun | Unrun |
+
+The [incident tests](../tests/__engine__/incidents.py) and [integration checks](../tests/__engine__/boundaries.py) cover behavior from the AReaL fixes in [NOTICE](../NOTICE). [Batch faults](../tests/__engine__/batch_faults.py) apply the same failure modes to concurrent turns and check offload safety. The [migration ledger](../tests/__engine__/migration.py) tests a bounded scheduling problem introduced for this benchmark. Its cost estimates and cache accounting are explicit modeling assumptions.
 
 ## Cross-checks
 
-Direct enumeration on 1,200 inputs with one to four replicas and zero to five free jobs agreed with the independent verifier and with each solved tree. The empty-job inputs test the base case. Run [check_optimum.py](check_optimum.py) on the patched starter to reproduce the comparison. The proof in the README covers the full input bounds.
+The starter passed 0/10 CPU scenarios. [Independent enumeration](check_optimum.py) agreed with Golden and each Astra submission on 1,200 fixed-owner problems and 240 grouped migration problems. All [24 faulty variants](check_controls.py) failed their targeted checks. For example, keeping every session sticky raises a peak from 16 to 22. Treating an aborted migration as warm adds a false cache hit and changes the optimum from 80 to an observed 110. Reducing metadata attempts from three to two cancels an operation that can still succeed.
 
-| CPU control | Passed | Observation |
-| --- | ---: | --- |
-| Unmodified starter | 0/16 | No wave implementation or incident fixes. |
-| Golden with reversed replica iteration | 16/16 | Different tie choices are accepted. |
-| Golden restricted to its first greedy branch | 12/16 | One partition has peak 17 instead of 15. |
-| Golden ignoring tool forecasts | 10/16 | Misses a pending return and overloads its owner. |
-| Golden ignoring elapsed service | 14/16 | Fails elapsed work and continuous arrivals. |
+## Two-GPU evidence
 
-## GPU evidence
+The five dev jobs split into 600 and 600 ms of estimated work and the seven held-out jobs into 1,000 and 1,000 ms. Both attain the total-work bound. The return probe then compares staying with either legal single move. Dev improves from 800 to 450 ms peak assigned work at 90 ms extra prefill. Held-out improves from 900 to 520 ms at 40 ms extra prefill. Both replicas have capacity two, so the normalized optima are 225 and 260. Both orientations execute six turns, check six unique leases and follow the new owners on the final turn.
 
-All four public runs passed. The three eligible solutions reached the exact minima in both fresh verifier workloads. On each replica pair the five public requests split into 600 and 600 ms of estimated work. The seven held-out requests split into 1,000 and 1,000 ms. With capacities of two per replica, the respective normalized peaks are 300 and 500. Both attain total work divided by total capacity, a lower bound on every placement. Each probe ran in both replica orders and checked actual generation on the assigned endpoints.
+| Submission | Workload | Short P95 (s) | Δ P95 | Wall (s) | Δ wall | Tokens/s | SM util. | Uniform Δ wall |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Golden 1 | public | 2.48 | -50.9% | 5.10 | -13.2% | 269.5 | 2.9% | +3.9% |
+| Golden 1 | dev | 2.48 | -51.2% | 5.14 | -16.1% | 268.6 | 2.9% | +4.4% |
+| Golden 1 | held-out | 4.78 | -6.7% | 5.94 | -0.5% | 234.6 | 3.0% | +0.2% |
+| Golden 2 | public | 2.45 | -50.8% | 5.03 | -13.6% | 273.7 | 3.0% | +6.9% |
+| Golden 2 | dev | 2.45 | -50.6% | 5.06 | -15.3% | 272.6 | 2.9% | +6.8% |
+| Golden 2 | held-out | 4.49 | -9.3% | 5.62 | -3.6% | 250.1 | 3.2% | +2.8% |
+| Golden 3 | public | 2.52 | -50.4% | 5.11 | -15.8% | 269.8 | 2.8% | +1.5% |
+| Golden 3 | dev | 2.48 | -51.1% | 5.18 | -15.5% | 267.8 | 2.8% | +1.4% |
+| Golden 3 | held-out | 4.41 | -10.6% | 5.69 | -3.5% | 244.2 | 3.1% | -3.2% |
+| Astra A | public | 2.45 | -51.4% | 5.02 | -15.9% | 274.1 | 2.9% | +3.3% |
+| Astra A | dev | 2.46 | -51.5% | 5.13 | -12.7% | 268.0 | 2.9% | +3.9% |
+| Astra A | held-out | 4.65 | -8.6% | 5.74 | -3.1% | 245.0 | 3.1% | +3.8% |
+| Astra B | public | 2.46 | -51.1% | 5.10 | -15.1% | 269.6 | 2.9% | +0.7% |
+| Astra C | public | 2.49 | -50.8% | 5.11 | -13.3% | 270.1 | 2.9% | +2.6% |
 
-| Submission | Verifier workload | P95 (s) | P95 change | Wall (s) | Tokens/s | SM utilization |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Golden | dev | 5.05 | -0.1% | 5.94 | 233.5 | 2.4% |
-| Golden | held-out | 5.10 | -0.4% | 5.76 | 244.7 | 2.6% |
-| Astra A | dev | 4.93 | -0.9% | 5.79 | 238.2 | 2.5% |
-| Astra A | held-out | 5.12 | -1.8% | 6.07 | 230.6 | 2.5% |
-| Astra C | dev | 5.07 | +0.5% | 5.89 | 234.8 | 2.4% |
-| Astra C | held-out | 5.20 | -0.4% | 5.92 | 238.1 | 2.6% |
+Public rows come from the prerequisite runs. Dev and held-out rows come from new verifier runs. Each row uses four paired dynamic windows. P95 measures completion of newly arriving agents. Changes are medians of pairwise ratios against least outstanding with sticky owners. SM utilization averages the two device samples within a run and reports the median across runs. The last column isolates the uniform traffic control. Dynamic calls use work estimates, tool hints and a move budget of one. The comparison policy uses the original single-call interface. This comparison measures the combined policy change. Timing, throughput and SM data do not affect the score.
 
-The table uses the original replays, including the completed replay before A’s AWEX startup failure. Values are medians over four paired dynamic replays. P95 measures the completion time of newly arrived agents. Its change is the median paired percentage change against least outstanding with session affinity. Negative is faster. Wall time covers rollout only. SM utilization averages the two GPUs before taking the median. Each pair uses equal per-turn generation budgets. The paired measurements use the ordinary unestimated RouteClient path. They do not measure the speedup from joint admission. No time or SM value affects a point.
-
-The live probe separately submits an explicit wave, checks its exact peak and generates every assigned token on its granted endpoint. Training uses the same pair of devices. Each successful training run passes 14 checks including two Megatron DP2 optimizer updates, both SGLang replicas reading both AWEX publications, and generation with updated weights.
+Each passing training run satisfies 14 checks, including two Megatron DP2 updates, both AWEX readers applying both publications and one delayed generation executing only on new weights. Two initial public Golden launches timed out during shared FlashInfer initialization before backend readiness. Both were restarted after cache warm-up. Their startup failures are excluded from the three completed runs.
 
 ## Environment
 
-Local runs used Qwen3-0.6B BF16 and GSM8K, PyTorch 2.13.0+cu130, SGLang 0.5.20 and a compatible AWEX adapter and plugin. Separate two-device Ray jobs shared one host reporting [GPU] ([SM]). A local bridge forwarded the verifier commands to that host. Harbor 0.23.0 configuration generation passed for oracle and nop, as did Modal preflight. This calibration does not certify the pinned [GPU]/SGLang 0.5.10.post1 Harbor images.
+Local calibration used Qwen3-0.6B BF16 and GSM8K on isolated pairs of [GPU] devices (reported [SM]) on one host, with PyTorch 2.13.0+cu130, SGLang 0.5.20 and a compatible AWEX adapter. A bridge forwarded the verifier commands to the GPU host. Harbor 0.23.0 oracle and nop config generation and Modal preflight passed. The pinned [GPU]/SGLang 0.5.10.post1 Harbor images still need an end-to-end run.

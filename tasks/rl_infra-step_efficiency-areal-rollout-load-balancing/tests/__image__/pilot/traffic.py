@@ -30,6 +30,7 @@ async def episode(args, registry, identity, client, http, generate, workload):
     start = time.monotonic()
     turns = []
     owners = {}
+    moves = Counter()
     targets = {}
     durations = {}
     active = set()
@@ -70,12 +71,15 @@ async def episode(args, registry, identity, client, http, generate, workload):
                     or k not in (0, 1)
                     or grant.weight_version != 0
                     or grant.backend_addr != args.backend[k]
-                    or owners.setdefault(label, k) != k
-                    or (resident and k != hot)
+                    or (resident and not j and k != hot)
+                    or (label in owners and owners[label] != k and not args.estimated)
                 ):
                     raise RuntimeError(
                         "Invalid replica, repeated generation or lost affinity"
                     )
+                if owners.get(label, k) != k:
+                    moves[label] += 1
+                owners[label] = k
                 sent = True
                 dispatched = time.monotonic()
                 if resident and not j:
@@ -99,7 +103,34 @@ async def episode(args, registry, identity, client, http, generate, workload):
                 )
                 return budget, "completed"
 
-            result = await client.execute(http, sid, send)
+            if args.estimated:
+                from areal.v2.inference_service.router.backend import Acquire
+
+                prefill = max(1, len(prompt) // 4)
+                request = Acquire(
+                    **identity,
+                    request_id=uuid4().hex,
+                    session_id=sid,
+                    work_ms=max(1, round(tick * 1000 * budget)),
+                    prefill_ms={"0": prefill, "1": prefill},
+                )
+
+                async def issue(r, g):
+                    if r.request_id != request.request_id:
+                        raise RuntimeError("Lost turn identity")
+                    value, outcome = await send(g)
+                    hint = None
+                    if j + 1 < len(row):
+                        tokens, delay = row[j + 1]
+                        hint = (
+                            round(tick * 1000 * delay),
+                            max(1, round(tick * 1000 * tokens)),
+                        )
+                    return value, outcome, hint
+
+                (result,) = await client.execute_wave(http, [request], 1, issue)
+            else:
+                result = await client.execute(http, sid, send)
             if result != (budget, 0) or not sent:
                 raise RuntimeError("Generation skipped or wrong result")
         await client.close_session(http, sid)
@@ -143,6 +174,7 @@ async def episode(args, registry, identity, client, http, generate, workload):
     return dict(
         turns=turns,
         owners=owners,
+        migrations=sum(moves.values()),
         durations=durations,
         started=start,
         finished=end,

@@ -29,6 +29,8 @@ from incidents import (
     stale_control_replies,
 )
 from placement import PLACEMENT_CASES
+from migration import budgeted_moves, returning_agents, overlapping_moves, cache_epoch
+from batch_faults import BATCH_CASES
 from continuous import CONTINUOUS
 from replay import (
     acquire_new,
@@ -406,6 +408,11 @@ CASES = (
     proxy_delivery,
     *PLACEMENT_CASES,
     *CONTINUOUS,
+    budgeted_moves,
+    returning_agents,
+    overlapping_moves,
+    cache_epoch,
+    *BATCH_CASES,
 )
 
 

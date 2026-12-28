@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import math
 from traffic import aggregate, episode
 import os
 import re
@@ -26,7 +27,7 @@ def free_port():
 
 
 async def wait_for_backend(session, url, process):
-    async with asyncio.timeout(240):
+    async with asyncio.timeout(600):
         while process.poll() is None:
             try:
                 async with session.get(f"{url}/health", timeout=4) as response:
@@ -38,11 +39,12 @@ async def wait_for_backend(session, url, process):
     raise RuntimeError(f"SGLang process exited during startup: rc={process.returncode}")
 
 
-async def generate(http, url, text, tokens):
+async def generate(http, url, text, tokens, *, audit=False):
     async with http.post(
         f"{url}/generate",
         json={
             "text": text,
+            "return_logprob": audit,
             "sampling_params": {
                 "temperature": 0,
                 "max_new_tokens": tokens,
@@ -57,6 +59,12 @@ async def generate(http, url, text, tokens):
         raise RuntimeError(
             f"Expected {tokens} generated tokens, got {meta['completion_tokens']}"
         )
+    if audit:
+        rows = meta["output_token_logprobs"]
+        if len(rows) != tokens or any(
+            not math.isfinite(r[0]) or type(r[1]) is not int for r in rows
+        ):
+            raise RuntimeError("Incomplete token or log probability record")
     return dict(meta, excerpt=payload["text"][:80])
 
 
@@ -180,6 +188,107 @@ async def exact_wave(http, registry, identity, endpoints, reverse):
     }
 
 
+async def live_migration(http, registry, identity, client, endpoints, busy):
+    """Two real agent histories initially share one replica. Replay both histories."""
+    from areal.v2.inference_service.router.backend import Acquire
+
+    sessions = [uuid4().hex for _ in range(2)]
+    histories = {
+        sid: f"Calculate {17 + i} times 23. Explain. Session {sid}."
+        for i, sid in enumerate(sessions)
+    }
+    events = []
+
+    async def stage(budgets, cold, budget):
+        requests = [
+            Acquire(
+                **identity,
+                session_id=sid,
+                request_id=uuid4().hex,
+                work_ms=n * 10,
+                prefill_ms={"0": cost, "1": cost},
+            )
+            for sid, n, cost in zip(sessions, budgets, cold, strict=True)
+        ]
+        owners = {}
+
+        async def send(r, g):
+            sid = r.session_id
+            i = sessions.index(sid)
+            k = int(g.backend_id)
+            if (
+                sid in owners
+                or k not in (0, 1)
+                or g.backend_addr != endpoints[k]
+                or g.weight_version != 0
+            ):
+                raise RuntimeError("Invalid live turn")
+            owners[sid] = k
+            meta = await generate(
+                http, endpoints[k], histories[sid], budgets[i], audit=True
+            )
+            histories[sid] += (
+                "\n" + meta["excerpt"] + f"\nTool result: {(17 + i) * 23}. Continue."
+            )
+            events.append(
+                dict(
+                    lease=g.lease_id,
+                    backend=k,
+                    turn=r.request_id,
+                    tokens=meta["completion_tokens"],
+                    cached_tokens=meta.get("cached_tokens"),
+                    token_logprobs=[row[:2] for row in meta["output_token_logprobs"]],
+                )
+            )
+            return r.request_id, "completed", None
+
+        values = await client.execute_wave(http, requests, budget, send)
+        if (
+            values != [(r.request_id, 0) for r in requests]
+            or (await registry.snapshot(**identity))["outstanding"]
+        ):
+            raise RuntimeError("Batch response or accounting mismatch")
+        return [owners[sid] for sid in sessions]
+
+    await registry.update_health(**identity, backend_id=str(1 - busy), healthy=False)
+    if await stage([16, 16], [0, 0], 0) != [busy, busy]:
+        raise RuntimeError("Could not seed cache owners")
+    await registry.update_health(**identity, backend_id=str(1 - busy), healthy=True)
+    await asyncio.sleep(0.02)
+    costs = [90, 170] if os.environ["BENCH_WORKLOAD"] == "dev" else [260, 40]
+    sizes = [36, 44] if os.environ["BENCH_WORKLOAD"] == "dev" else [52, 38]
+
+    def objective(owners):
+        work = [0, 0]
+        extra = moves = 0
+        for i, k in enumerate(owners):
+            charge = costs[i] if k != busy else 0
+            work[k] += 10 * sizes[i] + charge
+            extra += charge
+            moves += int(k != busy)
+        return max(work), extra, moves
+
+    optimum = min(
+        objective(row) for row in [[busy, busy], [1 - busy, busy], [busy, 1 - busy]]
+    )
+    chosen = await stage(sizes, costs, 1)
+    if objective(chosen) != optimum or optimum[0] >= objective([busy, busy])[0]:
+        raise RuntimeError("Returning batch did not reduce peak optimally")
+    if (
+        await stage([16, 16], costs, 0) != chosen
+        or len({e["lease"] for e in events}) != 6
+    ):
+        raise RuntimeError("Lost migrated ownership or repeated a lease")
+    for sid in sessions:
+        await client.close_session(http, sid)
+    return dict(
+        optimum=optimum,
+        sticky_peak=objective([busy, busy])[0],
+        owners=chosen,
+        events=events,
+    )
+
+
 async def busy_replica_probe(http, registry, identity, client, endpoints, busy):
     idle = 1 - busy
     long_tokens = 896 if os.getenv("BENCH_WORKLOAD") == "held-out" else 1024
@@ -229,6 +338,9 @@ async def busy_replica_probe(http, registry, identity, client, endpoints, busy):
     exact = await exact_wave(http, registry, identity, endpoints, busy)
     return {
         "exact_wave": exact,
+        "migration": await live_migration(
+            http, registry, identity, client, endpoints, busy
+        ),
         "busy_replica": busy,
         "probe_session": probe_id,
         "events": observed,
@@ -461,6 +573,7 @@ async def orchestrate(args):
                             *endpoints,
                             "--profile",
                             profile,
+                            *(["--estimated"] if scenario == "candidate" else []),
                             "--index",
                             str(index),
                             "--tick",
@@ -516,6 +629,7 @@ if __name__ == "__main__":
     wave_parser.add_argument(
         "--profile", choices=("dynamic", "uniform", "probe"), required=True
     )
+    wave_parser.add_argument("--estimated", action="store_true")
     wave_parser.add_argument("--index", type=int, default=0)
     wave_parser.add_argument("--tick", type=float, default=0)
     wave_parser.add_argument("--busy", type=int, choices=(0, 1), default=0)

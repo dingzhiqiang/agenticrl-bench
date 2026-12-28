@@ -219,6 +219,10 @@ class RouteClient:
                     await asyncio.sleep(0.1)
         raise RoutingError("POOL_FAILURE_UNCONFIRMED")
 
+    async def execute_wave(self, session, requests, migration_budget, generate):
+        """Run a fresh worker batch according to lease-contract.md."""
+        raise NotImplementedError
+
     async def execute(
         self,
         session: aiohttp.ClientSession,

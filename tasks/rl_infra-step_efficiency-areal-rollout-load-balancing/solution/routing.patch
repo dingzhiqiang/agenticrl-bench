@@ -112,7 +112,15 @@
                      task_id=task_id,
 --- a/areal/v2/inference_service/router/app.py
 +++ b/areal/v2/inference_service/router/app.py
-@@ -286,7 +286,10 @@
+@@ -19,6 +19,7 @@
+ from typing import Literal
+
+ import httpx
++from fastapi import Body
+ from fastapi import FastAPI, HTTPException, Request
+ from pydantic import BaseModel
+ from starlette.responses import JSONResponse
+@@ -286,7 +287,10 @@
      @app.exception_handler(RoutingError)
      async def routing_error_handler(request: Request, exc: RoutingError):
          status = 503 if exc.code in ("PAUSED", "UNAVAILABLE", "FAILED") else 409
@@ -124,7 +132,21 @@
 
      @app.post("/routing/backends/register", response_model=StatusResponse)
      async def register_backends(body: RegisterBackends, request: Request):
-@@ -298,6 +301,12 @@
+@@ -294,10 +298,26 @@
+         await backend_registry.register(body)
+         return StatusResponse(status="ok")
+
++    @app.post("/routing/wave")
++    async def route_wave(
++        request: Request,
++        requests: list[Acquire],
++        migration_budget: int = Body(..., ge=0, le=10),
++    ):
++        _require_admin_key(request, config.admin_api_key)
++        grants = await backend_registry.acquire_wave(requests, migration_budget)
++        return {"status": "ok", "grants": grants}
++
+     @app.post("/routing/release", response_model=StatusResponse)
      async def release_backend(body: Release, request: Request):
          _require_admin_key(request, config.admin_api_key)
          await backend_registry.release(body)
@@ -163,15 +185,29 @@
          super().__init__(message or code)
 
 
-@@ -107,6 +111,7 @@
+@@ -108,17 +112,31 @@
  class Lease:
      request: Acquire
      response: LeaseResponse
 +    started_ms: int
++
++
++@dataclass
++class Burst:
++    owner: str | None
++    forecast: tuple[int, int] | None
++    prefill_end: int
++    ran: bool = False
++    completed: bool = False
 
 
  @dataclass
-@@ -117,7 +122,9 @@
+ class Pool:
++    bursts: dict[str, Burst] = field(default_factory=dict, init=False)
++    warm: set[str] = field(default_factory=set, init=False)
+     registration: RegisterBackends
+     backends: dict[str, Backend]
+     state: PoolState = "PAUSED"
      control_seq: int = -1
      version: int = 0
      last_command: SetPoolState | None = None
@@ -182,7 +218,7 @@
      sessions: dict[str, str] = field(default_factory=dict)
      closed_sessions: set[str] = field(default_factory=set)
      session_outstanding: dict[str, int] = field(default_factory=dict)
-@@ -129,6 +136,86 @@
+@@ -130,6 +148,108 @@
      @property
      def outstanding(self) -> int:
          return sum(b.outstanding for b in self.backends.values())
@@ -191,92 +227,150 @@
 +HORIZON_MS = 5000
 +
 +
-+def place(pool: Pool, fresh: list[Acquire], now: int) -> dict[str, str]:
-+    """Solve one wave, retaining only a witness for the best peak."""
++def cold_cost(pool: Pool, request: Acquire, k: str) -> int:
++    sid = request.session_id
++    if not request.prefill_ms or sid in pool.bursts:
++        return 0
++    if sid in pool.warm and pool.sessions.get(sid) == k:
++        return 0
++    return request.prefill_ms[k]
++
++
++def place(pool: Pool, fresh: list[Acquire], now: int, budget: int) -> dict[str, str]:
++    """Search exactly. The incumbent is a feasible tuple in common integer units."""
 +    targets = {k: b for k, b in pool.backends.items() if b.healthy}
-+    owners = {}
-+    free = {}
-+    work = dict.fromkeys(targets, 0)
-+    returning = {r.session_id for r in fresh}
-+    for lease in pool.leases.values():
-+        key = lease.response.backend_id
-+        if key in work:
-+            estimate = lease.request.work_ms
-+            remaining = (
-+                HORIZON_MS if estimate is None else estimate - (now - lease.started_ms)
-+            )
-+            work[key] += min(HORIZON_MS, max(1, remaining))
-+    for sid, (start, end) in pool.forecasts.items():
-+        key = pool.sessions[sid]
-+        if key in work and sid not in returning:
-+            work[key] += max(0, min(now + HORIZON_MS, end) - max(now, start))
-+    for r in fresh:
-+        bound = pool.sessions.get(r.session_id)
-+        if r.work_ms is None:
-+            # The unestimated API always admits one request.
-+            owners[r.request_id] = bound or min(
++    if fresh[0].work_ms is None:
++        r = fresh[0]
++        return {
++            r.request_id: pool.sessions.get(r.session_id)
++            or min(
 +                targets,
 +                key=lambda k: Fraction(
 +                    targets[k].outstanding, targets[k].spec.capacity
 +                ),
 +            )
-+        elif bound is not None:
-+            owners[r.request_id] = bound
-+            work[bound] += min(HORIZON_MS, r.work_ms)
-+        else:
-+            group = (r.session_id is None, r.session_id or r.request_id)
-+            free.setdefault(group, []).append(r)
-+    if not free:
-+        return owners
-+    groups = sorted(
-+        [
-+            (
-+                sum(min(HORIZON_MS, r.work_ms) for r in batch),
-+                [r.request_id for r in batch],
++        }
++    work = dict.fromkeys(targets, 0)
++    for lease in pool.leases.values():
++        key = lease.response.backend_id
++        if key in work:
++            ms = lease.request.work_ms
++            work[key] += (
++                HORIZON_MS
++                if ms is None
++                else min(HORIZON_MS, max(1, ms + lease.started_ms - now))
 +            )
-+            for batch in free.values()
-+        ],
-+        key=lambda pair: -pair[0],
-+    )
++    for sid, burst in pool.bursts.items():
++        key = pool.sessions[sid]
++        if key in work:
++            work[key] += max(0, burst.prefill_end - now)
++    returning = {r.session_id for r in fresh}
++    for sid, (start, end) in pool.forecasts.items():
++        key = pool.sessions[sid]
++        if key in work and sid not in returning:
++            work[key] += max(0, min(now + HORIZON_MS, end) - max(now, start))
++    grouped = {}
++    for r in fresh:
++        grouped.setdefault(
++            (r.session_id, r.request_id if r.session_id is None else None), []
++        ).append(r)
++    groups = []
++    for batch in grouped.values():
++        r = batch[0]
++        sid = r.session_id
++        owner = pool.sessions.get(sid)
++        fixed = owner is not None and (
++            sid in pool.bursts or r.prefill_ms is None or budget == 0
++        )
++        candidates = [owner] if fixed else list(targets)
++        decode = sum(min(HORIZON_MS, q.work_ms) for q in batch)
++        options = [
++            (k, cold_cost(pool, r, k), int(owner is not None and k != owner))
++            for k in candidates
++        ]
++        groups.append((decode, options, [q.request_id for q in batch]))
++    groups.sort(key=lambda g: (len(g[1]), -g[0]))
 +    unit = lcm(*(b.spec.capacity for b in targets.values()))
 +    scale = {k: unit // b.spec.capacity for k, b in targets.items()}
-+    best = None
++    incumbent = None
 +    witness = {}
++    assignment = {}
 +
-+    def visit(i: int, peak: int) -> None:
-+        nonlocal best, witness
-+        if best is not None and peak >= best:
++    def visit(index, peak, prefill, moves):
++        nonlocal incumbent, witness
++        lower = peak, prefill, moves
++        if moves > budget or (incumbent is not None and lower >= incumbent):
 +            return
-+        if i == len(groups):
-+            best, witness = peak, owners.copy()
++        if index == len(groups):
++            incumbent = lower
++            witness = assignment.copy()
 +            return
-+        cost, ids = groups[i]
-+        seen = set()
-+        for k in sorted(targets, key=lambda k: (work[k] + cost) * scale[k]):
-+            # No unassigned group has a pinned owner. Equal states are interchangeable.
-+            state = work[k], scale[k]
-+            if state in seen:
-+                continue
-+            seen.add(state)
++        decode, options, ids = groups[index]
++        for k, cost, moved in sorted(
++            options,
++            key=lambda row: (
++                (work[row[0]] + decode + row[1]) * scale[row[0]],
++                row[1],
++                row[2],
++            ),
++        ):
 +            for rid in ids:
-+                owners[rid] = k
-+            work[k] += cost
-+            visit(i + 1, max(peak, work[k] * scale[k]))
-+            work[k] -= cost
++                assignment[rid] = k
++            work[k] += decode + cost
++            visit(
++                index + 1, max(peak, work[k] * scale[k]), prefill + cost, moves + moved
++            )
++            work[k] -= decode + cost
 +
-+    visit(0, max(work[k] * scale[k] for k in work))
++    visit(0, max(work[k] * scale[k] for k in work), 0, 0)
 +    return witness
 
 
  class BackendRegistry:
-@@ -169,71 +256,116 @@
+@@ -170,79 +290,171 @@
                  version=request.weight_version,
              )
 
 +    async def acquire(self, request: Acquire) -> LeaseResponse:
 +        return (await self.acquire_wave([request]))[0]
 +
-     async def acquire_wave(self, requests: list[Acquire]) -> list[LeaseResponse]:
+     async def verify_idle(
+         self, pool_id: str, run_id: str, control_seq: int, probe
+     ) -> None:
+-        """Check whether this training pause is safe for KV offload."""
+-        raise NotImplementedError
++        async def check():
++            async with self._lock:
++                pool = self._pool(pool_id, run_id)
++                if (
++                    pool.state != "PAUSED"
++                    or pool.control_seq != control_seq
++                    or pool.outstanding
++                    or not all(b.healthy for b in pool.backends.values())
++                ):
++                    raise RoutingError("NOT_DRAINED")
++                return list(pool.backends)
++
++        fields = {"dp_rank", "num_running_reqs", "num_waiting_reqs"}
++        for stage in range(2):
++            for k in await check():
++                try:
++                    rows = await probe(k, stage)
++                    if not (
++                        isinstance(rows, list)
++                        and len(rows) == 1
++                        and isinstance(rows[0], dict)
++                        and set(rows[0]) == fields
++                        and all(type(n) is int and n == 0 for n in rows[0].values())
++                    ):
++                        raise ValueError
++                except Exception as exc:
++                    raise RoutingError("NOT_DRAINED") from exc
++        await check()
+
+     async def acquire_wave(
+         self, requests: list[Acquire], migration_budget: int = 0
+     ) -> list[LeaseResponse]:
 -        """Place a simultaneous group of estimated turns. See lease-contract.md."""
 -        raise NotImplementedError
 -
@@ -314,7 +408,7 @@
 +                    raise RoutingError("UNAVAILABLE", retry_key=f"backend:{bound}")
 +                fresh.append(r)
 +            if fresh:
-+                owners = place(pool, fresh, now)
++                owners = place(pool, fresh, now, migration_budget)
 +                for r in fresh:
 +                    key = owners[r.request_id]
 +                    backend = pool.backends[key]
@@ -329,7 +423,12 @@
 +                    pool.leases[response.lease_id] = lease
 +                    backend.outstanding += 1
 +                    if (sid := r.session_id) is not None:
-+                        pool.forecasts.pop(sid, None)
++                        if sid not in pool.bursts:
++                            pool.bursts[sid] = Burst(
++                                pool.sessions.get(sid),
++                                pool.forecasts.pop(sid, None),
++                                now + cold_cost(pool, r, key),
++                            )
 +                        pool.sessions[sid] = key
 +                        pool.session_outstanding[sid] = (
 +                            pool.session_outstanding.get(sid, 0) + 1
@@ -340,7 +439,7 @@
 +        async with self._lock:
 +            pool = self._pool(request.pool_id, request.run_id)
 +            if lease := pool.leases.get(request.lease_id):
-+                self._release_lease(pool, lease)
++                self._release_lease(pool, lease, request.outcome)
 +                sid = lease.request.session_id
 +                if (
 +                    request.outcome == "completed"
@@ -421,7 +520,9 @@
 +            # Record retirement even if the original acquire has not arrived.
 +            self._finish_request(pool, request)
 +
-+    def _release_lease(self, pool: Pool, lease: Lease) -> None:
++    def _release_lease(
++        self, pool: Pool, lease: Lease, outcome: ReleaseOutcome = "not_sent"
++    ) -> None:
 +        del pool.leases[lease.response.lease_id]
 +        del pool.requests[lease.request.request_id]
 +        pool.backends[lease.response.backend_id].outstanding -= 1
@@ -429,6 +530,20 @@
 +        session_id = lease.request.session_id
 +        if session_id is not None:
 +            pool.session_outstanding[session_id] -= 1
++            burst = pool.bursts[session_id]
++            burst.ran |= outcome in ("completed", "aborted")
++            burst.completed |= outcome == "completed"
++            if not pool.session_outstanding[session_id]:
++                del pool.bursts[session_id]
++                if session_id not in pool.closed_sessions:
++                    if not burst.ran and burst.owner is not None:
++                        pool.sessions[session_id] = burst.owner
++                        if burst.forecast is not None:
++                            pool.forecasts[session_id] = burst.forecast
++                    elif burst.completed:
++                        pool.warm.add(session_id)
++                    elif burst.owner != pool.sessions[session_id]:
++                        pool.warm.discard(session_id)
 +        self._remove_closed_binding(pool, session_id)
 +
 +    @staticmethod
@@ -443,27 +558,30 @@
 
      @staticmethod
      def _remove_closed_binding(pool: Pool, session_id: str | None) -> None:
-@@ -248,6 +380,7 @@
+@@ -257,6 +469,8 @@
              pool = self._pool(request.pool_id, request.run_id)
              if pool.state == "CLOSED":
                  return
 +            pool.forecasts.pop(request.session_id, None)
++            pool.warm.discard(request.session_id)
              pool.closed_sessions.add(request.session_id)
              # The session tombstone now rejects retries of finished requests.
              # Keep active leases so a lost acquire reply can still be retried
-@@ -298,6 +431,11 @@
+@@ -307,6 +521,13 @@
                  pool.sessions.clear()
                  pool.closed_sessions.clear()
                  pool.session_outstanding.clear()
 +            if request.state == "CLOSED" or request.weight_version != pool.version:
 +                pool.forecasts.clear()
++                pool.bursts.clear()
++                pool.warm.clear()
 +            pool.pending_health = (
 +                set(pool.backends) if pool.polled and request.state == "READY" else None
 +            )
              pool.state = request.state
              pool.version = request.weight_version
              pool.control_seq = request.control_seq
-@@ -325,6 +463,10 @@
+@@ -334,6 +555,10 @@
 
      async def health_targets(self) -> list[tuple[str, str, str, str, int]]:
          async with self._lock:
@@ -474,7 +592,7 @@
              return [
                  (
                      pool_id,
-@@ -358,3 +500,5 @@
+@@ -367,3 +592,5 @@
                  # its failure nor its success describes the current generation.
                  return
              pool.backends[backend_id].healthy = healthy
@@ -521,7 +639,7 @@
 
      def set_sender_state(self, paused: bool, control_seq: int) -> None:
          with self._lock:
-@@ -94,46 +105,147 @@
+@@ -94,46 +105,159 @@
                  raise RoutingError("STALE_CONTROL")
              if self._failed and not paused:
                  raise RoutingError("FAILED")
@@ -633,6 +751,18 @@
 +                            raise ValueError(
 +                                "Router metadata update was not acknowledged"
 +                            )
++                        if path == "/routing/wave":
++                            grants = data.get("grants")
++                            if not isinstance(grants, list) or len(grants) != len(
++                                body["requests"]
++                            ):
++                                raise ValueError("Incomplete wave")
++                            parsed = [LeaseResponse.model_validate(g) for g in grants]
++                            if (
++                                len({g.lease_id for g in parsed}) != len(parsed)
++                                or len({g.weight_version for g in parsed}) != 1
++                            ):
++                                raise ValueError("Inconsistent wave")
                          return data
                      detail = data.get("detail", {})
 -                    if isinstance(detail, dict) and "code" in detail:
@@ -692,7 +822,7 @@
 
      async def release(
          self, session: aiohttp.ClientSession, lease: LeaseResponse, outcome: str
-@@ -143,18 +255,7 @@
+@@ -143,18 +267,7 @@
              "lease_id": lease.lease_id,
              "outcome": outcome,
          }
@@ -712,7 +842,122 @@
 
      def close_local_session(self, session_id: str) -> None:
          with self._lock:
-@@ -250,7 +351,7 @@
+@@ -220,8 +333,112 @@
+         raise RoutingError("POOL_FAILURE_UNCONFIRMED")
+
+     async def execute_wave(self, session, requests, migration_budget, generate):
+-        """Run a fresh worker batch according to lease-contract.md."""
+-        raise NotImplementedError
++        with self._lock:
++            if self._failed:
++                raise RoutingError("FAILED")
++            if self._paused:
++                raise RoutingError("PAUSED")
++            epoch = self._control_seq
++        execution = Execution(None)
++        task = asyncio.create_task(
++            self._dispatch_wave(
++                session, requests, migration_budget, generate, epoch, execution
++            )
++        )
++        self._tasks.add(task)
++
++        def done(t):
++            self._tasks.discard(t)
++            if not t.cancelled():
++                t.exception()
++
++        task.add_done_callback(done)
++        try:
++            return await asyncio.shield(task)
++        except asyncio.CancelledError:
++            with self._lock:
++                execution.cancelled = True
++            raise
++
++    async def _dispatch_wave(
++        self, session, requests, budget, generate, epoch, execution
++    ):
++        body = {
++            "requests": [r.model_dump() for r in requests],
++            "migration_budget": budget,
++        }
++        try:
++            reply = await self._post(session, "/routing/wave", body)
++        except RoutingError as exc:
++            if exc.code != "METADATA_UNCERTAIN":
++                raise
++            errors = await asyncio.gather(
++                *(
++                    self._cancel_uncertain_acquire(session, row)
++                    for row in body["requests"]
++                ),
++                return_exceptions=True,
++            )
++            for error in errors:
++                if isinstance(error, BaseException):
++                    raise error
++            raise RoutingError("ACQUIRE_CANCELLED") from exc
++        grants = [LeaseResponse.model_validate(g) for g in reply["grants"]]
++        with self._lock:
++            blocked = (
++                self._failed
++                or self._paused
++                or execution.cancelled
++                or self._control_seq != epoch
++                or any(r.session_id in self._closed for r in requests)
++            )
++
++        async def run(r, g):
++            hint = None
++            rejection = None
++            try:
++                if blocked:
++                    outcome = "not_sent"
++                    value = None
++                else:
++                    try:
++                        value, outcome, hint = await generate(r, g)
++                    except GenerationRejectedError as error:
++                        rejection = error
++                        outcome = "failed"
++                fields = (
++                    {}
++                    if hint is None
++                    else {"return_after_ms": hint[0], "return_work_ms": hint[1]}
++                )
++                await self._post(
++                    session,
++                    "/routing/release",
++                    {
++                        **self.identity,
++                        "lease_id": g.lease_id,
++                        "outcome": outcome,
++                        **fields,
++                    },
++                )
++            except BaseException as exc:
++                await self.fail_pool(session)
++                raise RoutingError("EXECUTION_UNCERTAIN") from exc
++            if rejection is not None:
++                raise rejection
++            return value, g.weight_version
++
++        results = await asyncio.gather(
++            *(run(r, g) for r, g in zip(requests, grants, strict=True)),
++            return_exceptions=True,
++        )
++        for kind in (RoutingError, BaseException):
++            for result in results:
++                if isinstance(result, kind):
++                    raise result
++        if blocked:
++            raise RoutingError("PAUSED")
++        return results
+
+     async def execute(
+         self,
+@@ -254,7 +471,7 @@
          execution: Execution,
          generate: Callable[[LeaseResponse], Awaitable[tuple[T, str]]],
      ) -> tuple[T, int]:
@@ -721,7 +966,7 @@
          while True:
              with self._lock:
                  closed = execution.session_id in self._closed
-@@ -262,8 +363,12 @@
+@@ -266,8 +483,12 @@
                  raise RoutingError("FAILED")
              if paused:
                  # Intentional training pauses do not consume the health budget.
@@ -735,7 +980,7 @@
                  continue
              # The ID is reused by _post's HTTP retries, never by a second generate.
              request = {
-@@ -273,12 +378,15 @@
+@@ -277,12 +498,15 @@
                  "session_id": execution.session_id,
              }
              try:
@@ -755,7 +1000,7 @@
                      await asyncio.sleep(0.05)
                      continue
                  if exc.code == "UNAVAILABLE":
-@@ -291,23 +399,24 @@
+@@ -295,23 +519,24 @@
                              or seq != self._control_seq
                          )
                      if interrupted:

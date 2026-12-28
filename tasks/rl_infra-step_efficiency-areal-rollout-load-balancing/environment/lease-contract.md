@@ -99,16 +99,16 @@ streaming, tool-validation errors and context-overflow semantics.
 ### Wave admission
 
 The in-process workflow calls
-`await registry.acquire_wave(requests: list[Acquire]) -> list[LeaseResponse]`.
+`await registry.acquire_wave(requests: list[Acquire], migration_budget: int = 0) -> list[LeaseResponse]`.
 Inputs have 1–10 distinct request IDs in one pool and run, at most four
 registered replicas and positive integer `work_ms` estimates. They can
 include several turns of one session and previously granted requests.
 Capacities are positive integers. Larger pools remain supported by the
-legacy interface. No new HTTP endpoint is required.
+legacy interface. New batch calls use the same registry and authentication as single calls.
 
 Return grants in input order. A retry must keep the same identity and
 estimate. Recover its active grant without charging twice, even during
-pause or session close. A changed estimate on a live ID conflicts.
+pause or session close. Any changed field of a live Acquire conflicts. The budget applies only to fresh work.
 Use the same request, lease and session state across both interfaces.
 Validate before committing. If a member fails, apply the Router error
 contract above and leave every prior reservation intact. Concurrent
@@ -145,34 +145,104 @@ For each healthy replica, build its initial work from these terms.
   close or a weight version change. A pause at the same version preserves
   them. A failed admission consumes nothing. Keep at most one forecast
   per session and remove closed session history.
-- Add `min(H, work_ms)` for every fresh request to the replica receiving
-  it. A returning session's owner is fixed. Count active retries only
-  in the initial work.
+- Add `min(H, work_ms)` per fresh turn and the extra prefill defined below.
+  Count retries only as active leases.
 
-### Objective
+### Ownership and objective
 
-Minimize the maximum of final work divided by capacity over **all healthy
-replicas**. Capacity is a service rate, not a lease limit. Compare ratios
-exactly. Every feasible allocation attaining the minimum is accepted.
-This is a per-wave guarantee. Realized future arrivals and measured GPU
-latency do not enter the objective.
+A session can move only when already bound, healthy, idle at admission
+and supplied with a `prefill_ms` map. Each map gives a nonnegative cold
+cost (0–5000 ms) for **every** replica ID. Fresh siblings have identical
+maps and one destination. No map means no extra cost and no move.
+Sessionless turns have no maps. A new session may start anywhere healthy.
+An unhealthy owner always blocks its session, even with spare budget.
 
-For example, with capacities 1 and 2, initial work 4 and 6, and two
-independent turns of 5 and 3 ms, assigning 3 to the first and 5 to the
-second gives a peak of 7. Assigning both to the second also gives 7.
-The other assignments give 9 and 12. Both minima earn full credit.
+Charge the map value once per session on its chosen destination. The
+cost is zero for an active session or a warm hit on its current owner.
+Only a completed turn warms its current owner. Weight changes invalidate
+all hits but preserve owners. A later completed turn warms again. The
+forecast term above already includes any expected prefill. A new prefill
+charge also contributes to later decisions while that session remains
+active, falling by one per elapsed ms from the original grant to zero,
+independent of which sibling finishes first. No charge survives drain
+of that session.
 
-Five safety groups cover the existing service contract. Eight placement
-checks and three multi-wave replays compare actual grants with independently
-computed exact optima and check accounting, affinity and lifecycle. Each
-check must pass all its inputs. No credit for the smoke test.
+A move counts once per distinct previously bound session whose owner
+changes, at most `migration_budget` (0–10) in this call. Moves take effect
+immediately for concurrent admissions. When an idle session starts a
+burst, the burst includes all overlapping turns until it next has zero
+active leases. A completed or aborted execution commits the new owner.
+A committed move drops the old hit. An abort alone does not warm a cold
+owner. If **all** turns in the burst were cancelled, failed or not sent,
+restore the previous owner, hit and original forecast interval of a
+previously bound session. No restoration after close. A first binding
+remains even on failure, cold. Ordinary calls participate in this same
+lifecycle.
 
-Each GPU workload checks a finite, initially empty two-replica wave
-against its exact minimum and runs those generations on the assigned
-devices. It also checks three-turn agent traffic, work conservation,
-lease cleanup, session affinity and two Megatron DP2 training updates
-with AWEX publication. The paired long-decode and tool-return replays
-report new-agent P95, resident latency, whole-wave time, throughput and
-SM utilization. These measurements carry no threshold for correctness.
-The public run is a prerequisite. The verifier repeats both workloads on
-fresh processes. Score is passes divided by 18. Reward requires all 18.
+Among feasible assignments minimize, in lexicographic order,
+
+1. maximum final work divided by capacity over all healthy replicas,
+2. total additional prefill ms for this call,
+3. number of moves for this call.
+
+Compare ratios exactly. Any tied optimum is valid. For example, two
+equal unit-rate replicas start with loads 10 and 0. Two distinct warm
+sessions on the first each return for 6 ms. Moving either costs 4 ms.
+With two moves allowed the best peak is 16, achievable by moving either
+one. Moving both gives 20 and staying gives 22.
+
+### Worker batch
+
+`POST /routing/wave` requires Router admin credentials. Its JSON object
+has `requests` (the full Acquire objects) and `migration_budget`. Success
+is HTTP 200 with `{"status":"ok","grants":[...]}` in input order. Errors
+follow the single-call protocol. A malformed or incomplete success is
+not an acknowledgement. No partial admission on error.
+
+`await client.execute_wave(http, requests, migration_budget, generate)`
+takes fresh Acquires with unique IDs for this client and run. Dispatch
+one joint batch. Invoke `await generate(request, grant)` concurrently
+once per turn after a valid response. It returns `(value, outcome, hint)`
+with outcome completed or aborted and hint None or a pair of return
+delay and work in ms for Release. Return a list of `(value, weight_version)`
+in request order. Each turn releases independently on completion.
+A GenerationRejectedError releases failed, allows siblings to finish
+and is re-raised. Unknown generation errors and unresolved releases
+take precedence as EXECUTION_UNCERTAIN and fail the pool. An uncertain
+generation retains its lease. Never cancel a dispatched sibling.
+
+The three-attempt metadata rules above apply per operation. On lost
+acquisition reconcile **every** unsent ID via the existing cancellation
+API. Report ACQUIRE_CANCELLED when all are confirmed. A structured
+rejection of the batch is final and propagated, including PAUSED and
+UNAVAILABLE (the batch workflow handles resubmission). The sender must
+be open at entry. A pause or sender epoch change before dispatch retires
+all grants as not_sent and raises PAUSED, even across a rapid resume.
+Cancellation of the caller propagates CancelledError. Any still-unsent
+batch must be retired and never dispatched. Already running callbacks
+must finish and reconcile independently of their caller.
+
+### Offload boundary
+
+Before releasing KV memory the controller calls
+`await registry.verify_idle(pool_id, run_id, control_seq, probe)`.
+Success returns None. The pool must be PAUSED in this exact epoch, with
+all replicas healthy and all leases drained. For each of two successive
+rounds obtain `await probe(backend_id, round_number)` for all members,
+round 0 before round 1. These are independent observations around the
+backend freeze. Require a single DP rank per reply, exactly
+`[{"dp_rank":0,"num_running_reqs":0,"num_waiting_reqs":0}]` with integer
+fields. A busy, missing or malformed observation, probe error or changed
+epoch raises RoutingError("NOT_DRAINED"). A wrong run raises STALE_RUN.
+Control operations must progress while a probe is pending. This check
+does not itself change pool state.
+
+### Scoring
+
+The ten CPU scenarios cover ordinary admission, session and workflow
+lifetime, joint placement, migration, continuous arrivals, overlapping
+bursts, cache epochs, lost replies, outages and publication. Both GPU
+points require a successful matching public run and safe ordinary
+admission, session and dispatch checks. Each verifier workload requires
+optimal live placement, exact execution and two training updates.
+Unrun checks count as zero. Score is passes divided by 12.

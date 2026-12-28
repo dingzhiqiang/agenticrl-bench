@@ -26,6 +26,7 @@ def brute_force(base, caps, jobs):
 async def main(submission):
     sys.path.insert(0, str(submission.resolve()))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/__engine__"))
+    from migration import History
     from placement import Scene, optimum
 
     rng = random.Random(20261223)
@@ -55,6 +56,23 @@ async def main(submission):
                         max(Fraction(base[k], c) for k, c in s.caps.items()) == target
                     )
                 total += 1
+    for i in range(240):
+        s = await History.create([rng.randint(1, 7) for _ in range(2 + i % 3)])
+        ids = []
+        for k in s.caps:
+            ids.extend(await s.seed(k, 1))
+        # Enumerate all legal assignments over mixed warm, cold and grouped
+        # sessions with a changing migration limit, then compare all three costs.
+        await s.wave(s.call(ids[0], rng.randint(1, 4900)))
+        jobs = []
+        for sid in ids + [uuid4().hex]:
+            fees = {k: rng.randint(0, 1900) for k in s.caps}
+            jobs.append(s.call(sid, rng.randint(1, 5900), fees))
+            if rng.randrange(2):
+                jobs.append(s.call(sid, rng.randint(1, 400), fees))
+        await s.wave(*jobs, limit=i // 3 % 5)
+        await s.flush()
+        total += 1
     print(f"Verified {total} instances including empty residual assignments")
 
 
