@@ -21,7 +21,7 @@ async def wait_until_ready(port, process):
 def training_replicas(config, output):
     devices = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
     if len(devices) != 2 or len(set(devices)) != 2:
-        raise RuntimeError(f"Expected two assigned GPUs: {devices}")
+        raise RuntimeError("Expected two assigned GPUs")
     site = Path(torch_memory_saver.__file__).resolve().parent.parent
     runtime = site / "nvidia/cu13/lib"
     env = dict(os.environ)

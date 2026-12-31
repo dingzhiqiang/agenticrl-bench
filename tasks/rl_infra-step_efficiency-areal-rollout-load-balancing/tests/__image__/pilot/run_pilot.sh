@@ -6,8 +6,7 @@ model=$2
 data_dir=$3
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 WANDB_MODE=disabled HF_DATASETS_CACHE="$run_dir/cache"
 export PYTHONDONTWRITEBYTECODE=1
-# CUDA's assembler supports the SMs targeted by the selected toolkit. The
-# assembler bundled with older Triton releases cannot assemble [SM] kernels.
+# Prefer the assembler from the installed CUDA toolkit.
 if [[ -z "${TRITON_PTXAS_PATH:-}" ]] && command -v ptxas >/dev/null; then
     TRITON_PTXAS_PATH=$(command -v ptxas)
     export TRITON_PTXAS_PATH
@@ -23,22 +22,14 @@ export RAY_NAMESPACE="${RAY_NAMESPACE:-areal-routing-$(basename "$run_dir")}"
 replay_dir="$run_dir/${PILOT_REPLAY_DIR:-replay}"
 train_dir="$run_dir/${PILOT_TRAIN_DIR:-train}"
 mkdir -p "$replay_dir" "$train_dir"
-printf 'host=%s visible_gpus=%s python=%s\n' "$(hostname)" "${CUDA_VISIBLE_DEVICES:-unset}" "$(command -v python)"
 python - <<'PY'
 import torch
 import sglang
 print("torch:", torch.__version__, "sglang:", sglang.__version__)
 assert torch.cuda.device_count() == 2
 for idx in range(2):
-    print(idx, torch.cuda.get_device_name(idx))
     assert float((torch.ones(4, device=f"cuda:{idx}") + 1).sum().cpu()) == 8
 PY
-if [[ "${PILOT_PHASE:-both}" == train ]]; then
-    inventory_dir="$train_dir"
-else
-    inventory_dir="$replay_dir"
-fi
-nvidia-smi --id="$CUDA_VISIBLE_DEVICES" --query-gpu=index,uuid,name --format=csv > "$inventory_dir/gpu-inventory.csv"
 replay_status=0
 if [[ "${PILOT_PHASE:-both}" != train ]]; then
 timeout 25m python -u ./pilot/live_replay.py run --source "$run_dir/replay-runtime" --model "$model" --output "$replay_dir" \

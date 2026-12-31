@@ -5,8 +5,8 @@
 ## Run with Harbor
 
 From the benchmark checkout, use Harbor 0.23.0 and a GPU provider supported by
-the repository runner. Each trial uses a two-[GPU] agent environment and a
-separate two-[GPU] verifier environment.
+the repository runner. The agent and verifier run in separate environments,
+each with two GPUs.
 
 ```bash
 task=rl_infra-step_efficiency-areal-rollout-load-balancing

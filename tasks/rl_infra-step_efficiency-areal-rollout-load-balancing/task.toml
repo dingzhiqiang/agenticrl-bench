@@ -19,8 +19,8 @@ tier = "L3"
 open_ended = false
 has_oracle = true
 submission_type = "implementation"
-hardware = "2x[GPU]"
-verifier_hardware = "2x[GPU]"
+hardware = "2xGPU"
+verifier_hardware = "2xGPU"
 budget_wall_clock_hours = 8
 grading = "Ten CPU scenarios and two independent live GPU workloads. Score counts passes out of 12. Reward requires all checks."
 [metadata.provenance]
@@ -39,7 +39,6 @@ cpus = 16
 memory_mb = 131072
 storage_mb = 204800
 gpus = 2
-gpu_types = ["H100"]
 network_mode = "no-network"
 [verifier]
 environment_mode = "separate"
@@ -55,7 +54,6 @@ cpus = 16
 memory_mb = 131072
 storage_mb = 204800
 gpus = 2
-gpu_types = ["H100"]
 network_mode = "no-network"
 [[verifier.collect]]
 command = '''

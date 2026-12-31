@@ -26,7 +26,7 @@ def sample():
                 else nvml.nvmlDeviceGetHandleByIndex(int(device))
             )
             if not nvml.nvmlGpmQueryDeviceSupport(handle).isSupportedDevice:
-                raise RuntimeError(f"GPM unavailable on assigned device {device}")
+                raise RuntimeError("GPM unavailable on assigned device")
             first, second = nvml.nvmlGpmSampleAlloc(), nvml.nvmlGpmSampleAlloc()
             samples.append((handle, first, second))
             nvml.nvmlGpmSampleGet(handle, first)

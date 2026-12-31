@@ -578,7 +578,7 @@ def start_backend(
         version("sglang") == "0.5.10.post1"
         and torch.cuda.get_device_capability()[0] >= 10
     ):
-        # This release defaults to FA3 on this architecture, which FA3 rejects.
+        # Use a compatible attention backend when the default is unsupported.
         extra_args = (
             "--attention-backend",
             "triton",
@@ -623,7 +623,7 @@ def start_backend(
 async def orchestrate(args):
     gpus = [id for id in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if id]
     if len(gpus) != 2 or len(set(gpus)) != 2:
-        raise RuntimeError(f"Expected an isolated two-GPU allocation, got {gpus}")
+        raise RuntimeError("Expected an isolated two-GPU allocation")
     output = args.output
     output.mkdir(parents=True, exist_ok=True)
     processes, files, endpoints = [], [], []
